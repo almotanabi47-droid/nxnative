@@ -25,6 +25,7 @@ static void upload_one(id<MTLTexture> dst, NSHashTable *buffers, uint8_t value) 
     id<MTLBuffer> b = up_alloc(32u << 20, &off);
     if (!b || !dst) { fprintf(stderr, "Could not allocate Metal upload fixture\n"); exit(1); }
     @autoreleasepool { [buffers addObject:b]; }
+#ifdef DM_NVN_LEGACY_RENDERER_TEST
     // The legacy Metal path uses a compute encoder for deswizzle and a blit
     // encoder for copies. Temporarily switch encoders so the regression can
     // initialize this private staging buffer on the GPU.
@@ -33,6 +34,12 @@ static void upload_one(id<MTLTexture> dst, NSHashTable *buffers, uint8_t value) 
     [fill fillBuffer:b range:NSMakeRange(off, 256) value:value];
     [fill endEncoding];
     g_up_ce = [g_up_cb computeCommandEncoder];
+#else
+    [g_up_ce fillBuffer:b range:NSMakeRange(off, 256) value:value];
+    // The host writes staging with dispatches, and up_flush orders only those before its copies, in this same encoder.
+    // A fill is blit work: without a barrier of its own the copy may read the staging before it.
+    [g_up_ce barrierAfterEncoderStages:MTLStageBlit beforeEncoderStages:MTLStageBlit visibilityOptions:MTL4VisibilityOptionDevice];
+#endif
     up_blit_add(b, off, 256, 256, MTLSizeMake(1, 1, 1), dst, 0, 0);
     [g_up_texs addObject:dst];
 }

@@ -10,7 +10,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 #include "hle_profile.h"   // the runtime game profile (DM_PROFILE): the RomFS marker path comes from it
-#include "game_profile.h"   // DM_GAME_TEX_BC_CPU: a game whose BC textures are decoded on the CPU runs on a GPU without BC
+#include <game_profile.h>   // runtime game profile (the RomFS marker path)
 #include "front.h"
 #include "romfs_image.h"
 #include "DataBookmark.h"
@@ -440,6 +440,7 @@ static NSString *program_env(NSString **msl_out) {
             fprintf(stderr, "[RED] boot: cannot consume restart parameter (errno %d)\n", errno);
         }
     }
+    dm_game_init(NULL);   // load <App>/dm/game_profile.tsv and select DM_PROGRAM before romfs_locate() reads DM_GAME_ROMFS_MARKER
     g_prog = prog; *msl_out = msl;   // boot_env locates the game data (romfs_locate(g_prog)), so a game with none yet still reaches the launcher (per-game data folders)
     return dmdir;
 }
