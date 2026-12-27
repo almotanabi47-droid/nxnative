@@ -55,3 +55,27 @@ class SeedTests(unittest.TestCase):
             self.path.unlink()
             self.path.with_suffix('.tsv.gz').touch()
             self.assertFalse(installer.seed_m2_profile(self.folder, manifest, stamp))
+
+    def test_pokken_signed_seed(self):
+        # No new path in a baseline missing the original manifest.
+        seed = installer.seed_pokken_profile
+        self.assertFalse(seed(self.folder))
+        self.path.write_bytes(b'# independent profile')
+        self.assertFalse(seed(self.folder))
+        self.assertEqual(self.path.read_bytes(), b'# independent profile')
+        self.path.write_bytes(b'placeholder')
+        with patch.object(installer, 'EMPTY_PROFILE', installer.sha(self.path)):
+            compressed = self.path.with_suffix('.tsv.gz')
+            compressed.touch()
+            self.assertFalse(seed(self.folder))
+            compressed.unlink()
+            self.assertTrue(seed(self.folder))
+            self.assertFalse(seed(self.folder))
+        header, *rows = self.path.read_text().splitlines()
+        self.assertEqual(header, '# TonTon M2 16.1 classic 0100b3f000be2000')
+        self.assertEqual(len(rows), 199)
+        self.assertEqual(len(set(rows)), len(rows))
+        for row in rows:
+            self.assertRegex(row, r'^R\t[0-9a-f]{896}$')
+            state = bytes.fromhex(row[2:])
+            self.assertFalse(any(state[50:104] + state[432:440]))

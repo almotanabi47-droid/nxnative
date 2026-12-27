@@ -558,7 +558,22 @@ def stage_pokken_stages(archive, prefix, manifest, app, nx):
         command(sys.executable, str(tool), str(nx), str(resources))
         extra = sorted(target.iterdir())
     verify_pokken_stages(archive, prefix, manifest, app)
+    # This renderer reads beside the signed shader map, not the Documents
+    # overlay. Only seed after checking both the base and DRP stage sets.
+    if seed_pokken_profile(resources / 'dm'):
+        extra.append(resources / 'dm/pso_manifest.tsv')
     return extra
+
+
+def seed_pokken_profile(folder):
+    path = folder / 'pso_manifest.tsv'
+    compressed = folder / 'pso_manifest.tsv.gz'
+    if (path.is_symlink() or not path.is_file() or compressed.exists()
+            or compressed.is_symlink() or sha(path) != EMPTY_PROFILE):
+        return False
+    seed = Path(__file__).resolve().parents[1] / 'dm/ios/prewarm/0100B3F000BE2000.tsv.gz'
+    path.write_bytes(gzip.decompress(seed.read_bytes()))
+    return True
 
 
 def verify_pokken_stages(archive, prefix, manifest, app):
