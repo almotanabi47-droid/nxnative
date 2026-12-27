@@ -3944,6 +3944,9 @@ static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSString *, NSString *> *g_shmap;
 static NSString *g_msl_dir;
 #include "nvn_pokken_stages.h"
+#ifdef POKKEN_DRP_CHAIN
+#include "nvn_pokken_matrix.h"
+#endif
 static NSString *exe_rel(const char *rel) {
     char buf[4096]; uint32_t n = sizeof buf;
     if (_NSGetExecutablePath(buf, &n)) return nil;
@@ -3998,6 +4001,9 @@ static void shmap_load(void) {
 }
 
 @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u; uint16_t tf_stride[4]; BOOL tf_capture_args; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, range_ro, read_only_slot0, afr, depth_out, has_dual, specialized, slice_variant, zero_image_variant, zero_image_aid, zero_image_reg, zero_image_format; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
+#ifdef POKKEN_DRP_CHAIN
+    BOOL matrix64;
+#endif
     id<MTLFunction> nonpoint_fn; id<MTLLibrary> nonpoint_lib; NSError *nonpoint_error; int nonpoint_tried;
     id<MTLFunction> min_reduction_fn; id<MTLLibrary> min_reduction_lib; int min_reduction_tried, min_reduction_last, min_reduction_notes;
     int min_reduction_bound, min_reduction_sid, min_reduction_tid, min_reduction_pso_failed;
@@ -4005,6 +4011,16 @@ static void shmap_load(void) {
     id<MTLBuffer> ab_buf; uint64_t ab_gpu; size_t ab_off; uint64_t ab_pass; uint32_t ab_binst;   // ab_pass: serial of the render pass that encoded this argument block - reused only within the same pass (the arena holding a block from another pass / another submission may already have been reclaimed and rewritten)
     id<MTLLibrary> bflib; int bflib_tried; NSMutableDictionary<NSString *, id<MTLFunction>> *bffn; } @end   // bflib: readable-tile version <key>_bf (merge B step 2)
 @implementation NvShader @end
+
+// Use the same bound for pass hazard checks and argument encoding.
+// This never changes the guest binding, deferred copies or later reads.
+static inline uint64_t deferred_cb_end(__unsafe_unretained NvShader *sh, unsigned slot, const p_bind_buf *u) {
+#ifdef POKKEN_DRP_CHAIN
+    return u->addr + pokken_matrix_read_size(sh->matrix64, slot, u->size);
+#else
+    return u->addr + u->size;
+#endif
+}
 #include "nvn_pso_skey.h"
 @interface NvProg : NSObject { @public NvShader *sh[6]; NSString *missing[6]; } @end
 @implementation NvProg @end
@@ -4201,6 +4217,12 @@ static NvShader *shader_load(NSString *pc, int stage) {
         if (sampler_limit_variant) o->specialized = 1;
     }
     char err[160];
+#ifdef POKKEN_DRP_CHAIN
+    if (stage == 0 && folder != g_msl_dir && pokken_matrix64(expected.UTF8String, pc.UTF8String)) {
+        o->matrix64 = YES;
+        MLOG("Pokken: bounded effect matrix in %s (vertex cb1, 64 bytes)", pc.UTF8String);
+    }
+#endif
     if (nvn_refl_from_json(j, &o->rf, err, sizeof err)) { MLOG("【红】着色器 %s 反射转换失败：%s", pc.UTF8String, err); return nil; }
     if (j[@"legacy_image_atomic"]) {
         NSDictionary *proof = j[@"legacy_image_atomic"];
@@ -6377,9 +6399,10 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
                 slots[aid] = zero_bank_gpu(); USE(zero_bank(), MTLResourceUsageRead); continue;
             }
             use_rec("buf", u->addr, u->size, 0, NULL);
-            if (g_nubd && ubd_hits(u->addr, u->addr + u->size)) {   // inline updates deferred in this pass (see mtl_sub_update); ubd_conflict made sure they cover the binding
-                if (ubd_covers(u->addr, u->addr + u->size)) {
-                    gpu = ubd_shadow(u->addr, u->addr + u->size);
+            uint64_t read_end = deferred_cb_end(sh, reg, u);
+            if (g_nubd && ubd_hits(u->addr, read_end)) {
+                if (ubd_covers(u->addr, read_end)) {
+                    gpu = ubd_shadow(u->addr, read_end);
                     // Argument-buffer pointees need an explicit useResource on Metal 3.
                     NSUInteger shadow_off; id<MTLBuffer> shadow = legacy_buffer_at(gpu, &shadow_off);
                     if (!shadow) MDIE("推迟 uniform 的影子缓冲未登记");
@@ -8282,7 +8305,10 @@ static int ubd_conflict(NvProg *pr, const p_draw *dw, const p_draw_idx *di) {
         for (int i = 0; i < sh->rf.nb; i++) { const nvn_rbind *b = &sh->rf.b[i]; if (b->reg >= 16) continue;
             const p_bind_buf *u = b->kind == NVN_RB_SBUFP ? &S.ssbo[st][b->reg] : &S.ubo[st][b->reg];
             if (!u->addr) continue;
-            if (b->kind == NVN_RB_CBUF) { if (ubd_hits(u->addr, u->addr + u->size) && !ubd_covers(u->addr, u->addr + u->size)) return 1; }
+            if (b->kind == NVN_RB_CBUF) {
+                uint64_t read_end = deferred_cb_end(sh, b->reg, u);
+                if (ubd_hits(u->addr, read_end) && !ubd_covers(u->addr, read_end)) return 1;
+            }
             else if (b->kind == NVN_RB_TEXU || b->kind == NVN_RB_SAMPU) { uint64_t h = u->addr + b->off; if (ubd_hits(h, h + 4) && !ubd_covers(h, h + 4)) return 1; }
             else if (b->kind == NVN_RB_SBUFP || b->kind == NVN_RB_UBOP) { if (ubd_hits(u->addr, u->addr + (u->size ? u->size : 1)) &&
                 !link_palette(sh, st, b, u)) return 1; } } }
