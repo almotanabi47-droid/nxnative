@@ -160,6 +160,8 @@ def build(gid, patched, control, other_programs=()):
             can = table[need]
             if can is not None and want not in can: sys.exit(f'settings.tsv:{n}: needs a value {need} never takes: {want} (it takes {", ".join(sorted(can))})')
         if not shown(cond, n): continue
+        if var == 'DM_FRAMEGEN' and 'ARCEUS_TIMING' in keys and platform == 'mac':
+            m['needs'] = 'DM_ARCEUS_FPS=30'
         s = {'env': var, 'kind': kind, 'section': section, 'label': label, 'note': note, 'default': value(default, n), **m}
         if var == 'DM_PRESENT_UPSCALE' and platform == 'mac' and os.environ.get('GFXAPI') == 'nvn': s['default'] = g.get('mac_present_upscale', s['default'])
         if var == 'DM_RENDER_SCALE' and base: s['base'] = base   # the render scale in pixels, for the console mode chosen
