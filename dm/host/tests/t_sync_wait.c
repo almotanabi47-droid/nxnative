@@ -413,6 +413,12 @@ static void check_witcher_wait_frames(void) {
         saved[1] = TEST_GUEST_PC;
         saved[3] = root;
         assert(retire_walk_to_root(&t, (uintptr_t)stack, 0));
+        saved[0] = 0;
+        assert(!retire_walk_to_root(&t, (uintptr_t)stack, 0));
+        assert(t.retire_depth == 2 && t.retire_bad_link_pc == TEST_GUEST_PC);
+        saved[0] = (uintptr_t)(saved + 2);
+        assert(retire_walk_to_root(&t, (uintptr_t)stack, 0));
+        assert(!t.retire_bad_link_pc);
         assert(!retire_walk_to_root(&t, (uintptr_t)stack, 1));
         t.last_svc = 0x18;
         assert(!retire_walk_to_root(&t, (uintptr_t)stack, 0));

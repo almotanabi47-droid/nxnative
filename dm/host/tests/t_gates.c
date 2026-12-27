@@ -1,5 +1,10 @@
 // Dispatch valid synthetic gates across multiple NSO/NRO-sized batches, without game code.
+#if defined(DM_TEST_ARCEUS_GATES)
+#define DM_ARCEUS_V262144_INPUTS 1
+#include "../hle_legacy.inc"
+#else
 #include "../hle.c"
+#endif
 #include <assert.h>
 #include <signal.h>
 #include <sys/resource.h>
@@ -59,6 +64,26 @@ static void check(unsigned count) {
     }
 }
 int main(void) {
+#ifdef DM_TEST_ARCEUS_GATES
+    // Exercise the actual iOS registration and dispatch, including both
+    // animation observations. A direct call to the timing code misses this.
+    gate_obs_set(OBS_ARCEUS_TIMING, observe);
+    const int timing[] = {35, 291, 291, 547};
+    const unsigned param[] = {0, 1, 1, 2};
+    for (unsigned n = 0; n < 4; ++n) {
+        uint64_t regs[32] = {99};
+        gate_register(address(n), kinds[3], timing[n], address(n) - 4);
+        assert(gate_obs_present(OBS_ARCEUS_TIMING));
+        assert(!gate_obs_present(OBS_ARCEUS_ASPECT));
+        gate_dispatch(address(n), regs);
+        assert(regs[0] == param[n]);
+    }
+    gate_register(address(4), kinds[0], 35, address(4) - 4);
+    uint64_t regs[32] = {0};
+    assert(gate_dispatch(address(4), regs) == address(4) - 4 + 35);
+    puts("PASS: retained Arceus timing observations dispatch without changing SVC arguments");
+    return 0;
+#else
     // Dispatch before any gate is registered must abort cleanly instead of dereferencing NULL.
     expect_abort(0, address(0));
 
@@ -79,4 +104,5 @@ int main(void) {
     expect_abort(1, address(22501));
     expect_abort(0, address(22502));
     return 0;
+#endif
 }

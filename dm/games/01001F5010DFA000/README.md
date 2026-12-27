@@ -292,3 +292,79 @@ averaged 29.90 displayed fps with eight gaps over 50 ms (maximum
 pipeline creation. On the repeated route, frames 3,601–5,100 averaged
 29.98 displayed fps with a maximum gap of 37.52 ms and 18.00 ms
 of GPU time at the 99th percentile. Thermal state stayed at zero.
+
+### iPadOS 16.1 retained 1.1.1 timing and interpolation
+
+The v262144 image (main build ID `aee8f150dda1b5a838806e1a5ea6827a`)
+stores timing observation 35 in the low byte. Its high bits select the
+frame clock, animation step or present interval. Both gate readers now
+translate the retained observation numbers at registration. Without that
+translation the legacy reader could see the gate table but never invoke
+the timing handler. Changing the frame limit alone left the game at 30 Hz.
+Keep the build ID, segment and gate checks in `dm_arceus_timing_init`.
+
+Set the game-specific operation mode to Handheld for the 720p path.
+It overrides the global mode and the initial environment. The allocated
+swap chain still says 1920x1080. Check WindowCrop and the spatial scaler
+input (1280x720). `DM_ARCEUS_FPS=60` requests real game updates with the
+active clock delta. The 66.67 ms hitch clamp still applies. This does not
+guarantee that every scripted counter follows elapsed time.
+
+With the 60.637 M2 build, the route from Galaxy Hall past the market and
+back yielded 115 HUD samples, median 60 game / 120 displayed, minimum
+57 / 72. In 29 consecutive 300-update windows after frame 1500 the host
+reported 145.662 active seconds and 145.655 seconds of game steps.
+The first load had larger clamped intervals. The 1080p market pass with
+interpolation had medians of 48 / 60 in 63 samples. These were separate
+runs. Thermal state was nominal in the 720p run.
+
+The 60.638 classic presenter starts the 60 Hz path with an eighth-size
+motion and candidate grid. It reuses the just-committed cropped snapshot
+for the real present, keeping both pictures at the original crop size.
+The per-game gear choice takes precedence over `DM_FRAMEGEN=opticalflow`
+on subsequent launches. A 120 Hz display is needed for 60 to 120.
+
+### Repeated uploads on the classic renderer
+
+In the M2 village entrance view, 60.638 made 1,075 draws per frame and
+spent 16.024 ms of CPU time in submission. Turning back toward Galaxy
+Hall changed the draw count to 1,037 but reduced submission to 5.499 ms.
+An instrumented 60.639 found BC7 decoding in the repeated upload path.
+With the existing exact-byte reuse enabled, the run had 84,273 matches
+and 66 misses over 9,300 frames. It still issued each required upload.
+
+The shared classic code now uses the cache automatically on CPU BC7 and
+BC6H reuploads. The key includes the layout, pool, storage and serial.
+Each hit compares the complete compressed image. The cache owns at most
+32 entries and 32 MiB. iOS releases it on the next reupload below 128 MiB
+of available process memory and waits for 256 MiB before resuming.
+`DM_NVN_CPU_DECODE_CACHE=0` disables reuse. The explicit value 1 keeps
+the diagnostic available for other software-decoded formats too.
+Large first-use BC7 and BC6H staging decodes split into four independent
+block-row ranges. These decisions do not depend on the title ID.
+On supported systems the renderer checks the live Metal device for
+native BC before falling back. Mac Metal 4 takes the native path.
+
+For 60 to 120 on the M2 use Handheld, standard scaling and interpolation.
+In the 60.640 village test, 155 HUD samples had a median of 60 / 120
+with lows of 54 / 66 when turning. The recorded 12,000 updates after
+frame 1,500 took 200.774 seconds of active time and 200.774 seconds of
+simulated time. Load stalls and unsampled scripted counters still have
+the qualifications above.
+
+### Docked 1080p with MetalFX and interpolation on M2
+
+For the high-resolution profile, select Docked, MetalFX and optical flow.
+The iPadOS 16.1 test used 1920x1080 input and a 2732x1536 active
+picture at 120 Hz. The elapsed-time patch is specific to the verified
+v262144 build. The display rate includes synthesized frames.
+
+In the village, the last 45 seconds of the 60.643 sample contained
+2,024 game frames and 521 generated frames (45.0 / 56.6 fps).
+60.644 uses measured intervals and GPU cost to adapt the interpolation
+quota for the elapsed-time path. A 45-second route produced 1,820 game
+frames and 1,539 generated frames (40.4 / 74.6 fps). Over the final
+25 seconds the counts were 1,035 and 1,036. The higher display rate
+cost some simulation throughput under load. These runs do not establish
+sustained 60 / 120 at 1080p. Over 4,800 updates after the initial 1,500,
+107.992 seconds of active time corresponded to 107.955 simulated seconds.

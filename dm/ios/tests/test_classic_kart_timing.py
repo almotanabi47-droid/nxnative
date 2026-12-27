@@ -22,10 +22,43 @@ class ClassicTiming(unittest.TestCase):
                             path, *sources, "-o", exe], check=True)
             subprocess.run([exe], check=True, timeout=20)
 
+    def test_bc_capability(self):
+        # The phone and Mac share this choice even when the compatibility
+        # minimum SDK predates the device capability selector.
+        with tempfile.TemporaryDirectory() as tmp:
+            src = Path(tmp) / "capability.m"
+            exe = src.with_suffix("")
+            src.write_text(r"""
+#include <assert.h>
+#include "legacy/nvn_bc_upload.h"
+@interface MockDevice : NSObject
+@property BOOL supportsBCTextureCompression;
+@end
+@implementation MockDevice
+@end
+int main(void) {
+    @autoreleasepool {
+        MockDevice *d = [MockDevice new];
+        assert(nvn_needs_bc_fallback((id)d, NULL));
+        d.supportsBCTextureCompression = YES;
+        assert(!nvn_needs_bc_fallback((id)d, "0"));
+        assert(!nvn_needs_bc_fallback((id)d, NULL));
+        assert(nvn_needs_bc_fallback((id)d, "1"));
+        assert(nvn_needs_bc_fallback(nil, NULL));
+    }
+}
+""")
+            flags = ["-O2", "-fblocks", "-fobjc-arc", "-Werror", "-I", GFX / "nvn"]
+            subprocess.run(["clang", *flags, src, "-framework", "Foundation", "-o", exe], check=True)
+            subprocess.run([exe], check=True, timeout=10)
+            if shutil.which("xcrun") and subprocess.run(
+                    ["xcrun", "--sdk", "iphoneos", "--show-sdk-path"],
+                    capture_output=True).returncode == 0:
+                subprocess.run(["xcrun", "--sdk", "iphoneos", "clang", *flags, "-target",
+                                "arm64-apple-ios16.1", "-fsyntax-only", src], check=True)
+
     def test_staged_bc_matches_serial(self):
-        source = (CLASSIC / "nvn_mtl_legacy.inc").read_text()
-        start = source.index("static int legacy_decode_staged(")
-        decoder = source[start:source.index("\n}", start) + 2]
+        decoder = '#include "' + str(GFX / "nvn/legacy/nvn_bc_upload.h") + '"'
         self.run_c(r"""
 #include <assert.h>
 #include <stdlib.h>
@@ -46,7 +79,7 @@ static void compare(unsigned fmt, unsigned w, unsigned h) {
     memset(a, 0xab, output);
     memset(b, 0xab, output);
     assert(!nvn_bc_decode(fmt, src, pitch, w, h, a, stride));
-    assert(!legacy_decode_staged(fmt, src, pitch, w, h, b, stride));
+    assert(!nvn_bc_upload_decode(fmt, src, pitch, w, h, b, stride));
     assert(!memcmp(a, b, output));  // Include untouched row padding.
     free(a);
     free(b);

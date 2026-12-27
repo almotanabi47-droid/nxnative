@@ -107,17 +107,26 @@ static _Atomic uint64_t g_oot_fg_slot_done[OOT_FG_RING];
 static uint64_t g_oot_fg_slot_submitted[OOT_FG_RING];
 static pthread_mutex_t g_oot_fg_mu = PTHREAD_MUTEX_INITIALIZER;
 static pthread_cond_t g_oot_fg_cv = PTHREAD_COND_INITIALIZER;
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+static _Atomic unsigned classic_midpoint_us;
+#endif
 
 static void oot_fg_gpu_note(double sec, NSUInteger w, NSUInteger h, double period, int budgeted) {
     static pthread_mutex_t mu = PTHREAD_MUTEX_INITIALIZER;
     static double v[300];
     static int n = 0;
+    static NSUInteger width, height;
     if (!(sec > 0 && sec < 1.0)) return;
     pthread_mutex_lock(&mu);
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+    unsigned us = (unsigned)(sec * 1e6);
+    unsigned prior = atomic_load_explicit(&classic_midpoint_us, memory_order_relaxed);
+    if (us < 50000) atomic_store_explicit(&classic_midpoint_us,
+        prior && w == width && h == height ? (prior * 7 + us) / 8 : us, memory_order_relaxed);
+#endif
     // Track real GPU time, including the generated picture's upscale. A
     // single pipeline warmup should never reduce motion search quality.
     static unsigned total, slow;
-    static NSUInteger width, height;
     static int last_mode;
     if (width != w || height != h || last_mode != budgeted) {
         width = w; height = h; last_mode = budgeted;
@@ -216,6 +225,11 @@ static int oot_fgw_prepare(MTLPixelFormat fmt, NSUInteger w, NSUInteger h) {
     g_oot_fgw_mvp = oot_fgw_tex(MTLPixelFormatRG16Float, g_oot_fgw_lw[0], g_oot_fgw_lh[0]);
     g_oot_fgw_conf = oot_fgw_tex(MTLPixelFormatR16Float, g_oot_fgw_lw[0], g_oot_fgw_lh[0]);
     NSUInteger tile = key[3] ? 4 : 2;
+#if defined(NFS_BND2_CHAIN) || defined(DM_ARCEUS_V262144_INPUTS)
+    // At 60 Hz match one candidate per motion cell. Only the search
+    // runs at 1/8 resolution. Synthesis and the real picture stay full size.
+    if (key[3] == 2) tile = step;
+#endif
     g_oot_fgw_msel = oot_fgw_tex(key[3] ? MTLPixelFormatRGBA16Float : MTLPixelFormatRGBA32Float,
                                 (w + tile - 1) / tile, (h + tile - 1) / tile);
     if (!g_oot_fgw_mvt || !g_oot_fgw_mvf || !g_oot_fgw_mvp || !g_oot_fgw_conf || !g_oot_fgw_msel) {
@@ -276,11 +290,12 @@ static int classic_direct_midpoint(int slot) {
 // includes generated pictures). Keep snapshots current on every frame so
 // a missed midpoint never bridges two nonconsecutive game frames.
 typedef struct { double elapsed; int count, quota, phase, stable; } classic_fg_cadence;
-static int classic_fg_admit(classic_fg_cadence *c, double dt, double period) {
+static int classic_fg_admit_limit(classic_fg_cadence *c, double dt, double period, int ceiling) {
     if (dt <= 0 || dt >= 0.050 || !c->quota) {
-        *c = (classic_fg_cadence){.quota = 4};
+        *c = (classic_fg_cadence){.quota = ceiling};
         return 1;
     }
+    if (c->quota > ceiling) c->quota = ceiling;
     c->elapsed += dt;
     if (++c->count == 12) {
         double ratio = c->elapsed / (period * c->count);
@@ -288,7 +303,7 @@ static int classic_fg_admit(classic_fg_cadence *c, double dt, double period) {
             if (c->quota > 1) c->quota -= ratio > 1.12 && c->quota > 2 ? 2 : 1;
             c->stable = 0;
         } else if (ratio < 1.012 && ++c->stable >= 3) {
-            if (c->quota < 4) ++c->quota;
+            if (c->quota < ceiling) ++c->quota;
             c->stable = 0;
         } else if (ratio >= 1.012) c->stable = 0;
         c->count = 0;
@@ -298,6 +313,88 @@ static int classic_fg_admit(classic_fg_cadence *c, double dt, double period) {
     if (c->phase < 4) return 0;
     c->phase -= 4;
     return 1;
+}
+static inline int classic_fg_admit(classic_fg_cadence *c, double dt, double period) {
+    return classic_fg_admit_limit(c, dt, period, 4);
+}
+
+// With an elapsed-time clock the requested source rate is a ceiling. At
+// 45 actual Hz a 120 Hz display can show pairs. Use completed GPU samples
+// and source intervals, never the interpolated count or the game clock.
+static inline int classic_fg_elapsed_pair(classic_fg_cadence *c, double dt, unsigned midpoint_us) {
+    if (!c->quota || dt <= 0 || dt >= .050) {
+        *c = (classic_fg_cadence){.quota = 4};
+        return 1;
+    }
+    c->elapsed += dt;
+    if (++c->count == 12) {
+        double mean = c->elapsed / c->count;
+        // Keep input responsive under sustained pressure. Estimate the
+        // cost of restoring the missing midpoints before raising the quota.
+        double extra = midpoint_us * 1e-6 * (4 - c->quota) * .25;
+        if (mean > .028 || (mean > .024 && midpoint_us > 10000)) {
+            c->quota = c->quota > 2 ? 2 : 1;
+            c->stable = 0;
+        } else if (c->quota < 4 && mean + extra < .026 && midpoint_us < 9000) {
+            if (++c->stable == 2) { c->quota = 4; c->stable = 0; }
+        } else c->stable = 0;
+        c->elapsed = 0;
+        c->count = 0;
+    }
+    c->phase += c->quota;
+    if (c->phase < 4) return 0;
+    c->phase -= 4;
+    return 1;
+}
+#endif
+
+#ifdef NFS_BND2_CHAIN
+// Thermal state alone cannot distinguish a 9 ms coastal road from a
+// 16 ms night scene. Watch completed game work on the present thread.
+// Require sustained headroom before adding the optional midpoints back.
+typedef struct { int count, busy, saturated, light, recovery, limited, pressure, relief; } nfs_fg_load;
+static double nfs_finished_gpu_ms;
+// The native 1:1 SDR presentation normally samples the generated texture
+// once just to copy it to the layer. Metal can store the same RGBA values
+// directly in a writable BGRA drawable, with format conversion on write.
+static int nfs_direct_output(id<MTLTexture> dst, MTLPixelFormat src, NSUInteger w, NSUInteger h) {
+    if (!dst || dst.framebufferOnly || dst.width != w || dst.height != h ||
+        src != MTLPixelFormatRGBA8Unorm || dst.pixelFormat != MTLPixelFormatBGRA8Unorm ||
+        atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) return 0;
+    return dst.usage == MTLTextureUsageUnknown || (dst.usage & MTLTextureUsageShaderWrite);
+}
+static void nfs_midpoint_limit(classic_fg_cadence *c, int previous, int next) {
+    // A reduced quota itself causes alternating short and long waits for
+    // drawables. Once GPU recovery is proven, start a fresh cadence window
+    // without touching the consecutive source images in the motion ring.
+    if (next > previous) *c = (classic_fg_cadence){.quota = next};
+}
+static void nfs_note_load(nfs_fg_load *load, double ms, double period) {
+    if (!(ms > 0)) return;
+    load->busy += ms >= 0.84 * period * 1000;
+    load->saturated += ms >= 0.90 * period * 1000;
+    load->light += ms < 0.66 * period * 1000;
+    if (++load->count < 12) return;
+    if (load->busy >= 4) load->limited = 1;
+    // At 15 ms the remaining 1.67 ms cannot consistently cover every
+    // other midpoint at 1080p. Keep one per four until there is headroom.
+    if (load->saturated >= 4) load->pressure = 1;
+    if (load->pressure && load->busy < 2) {
+        if (++load->relief >= 5) load->pressure = load->relief = 0;
+    } else load->relief = 0;
+    if (load->limited && load->light >= 10) {
+        if (++load->recovery >= 15) load->limited = load->recovery = 0;
+    } else load->recovery = 0;
+    load->count = load->busy = load->saturated = load->light = 0;
+}
+#endif
+
+#if defined(NFS_BND2_CHAIN) || defined(DM_ARCEUS_V262144_INPUTS)
+// The present thread submits both commands to g_q. Only a committed
+// snapshot from this call is eligible, never the previous frame on a stall.
+static id<MTLTexture> classic_committed_snapshot(uint64_t before) {
+    const oot_fg_slot *s = &g_oot_fg_ring[g_oot_fg_seq % OOT_FG_RING];
+    return g_oot_fg_seq != before && s->seq == g_oot_fg_seq ? s->tex : nil;
 }
 #endif
 
@@ -410,6 +507,12 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
         cx = (NSUInteger)crop[0]; cy = (NSUInteger)crop[1]; cw = (NSUInteger)crop[2]; ch = (NSUInteger)crop[3];
     }
     id<MTLTexture> raw = present_raw_src(src);
+#if defined(NFS_BND2_CHAIN) || defined(DM_ARCEUS_V262144_INPUTS)
+    // Keep a 60 -> 120 run on the compact grid from the first frame.
+    // Waiting for a missed deadline makes the queue back up at dusk.
+    if (period > 0 && period < 0.020 && ((cw == 1280 && ch == 720) || (cw == 1920 && ch == 1080)))
+        atomic_store(&g_oot_fg_budgeted, 2);
+#endif
     if (!raw || !oot_fgw_prepare(raw.pixelFormat, cw, ch)) {
 #if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
         classic_fg_disable(1);
@@ -473,7 +576,33 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
 #if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
     static classic_fg_cadence cadence;
     if (period < 0.020 && g_oot_fgw_key[3] == 2) {
+#ifdef NFS_BND2_CHAIN
+        static nfs_fg_load load;
+        static int ceiling = 4;
+        if (!dt || dt >= .050 || cw != 1920 || ch != 1080) load = (nfs_fg_load){0};
+        else nfs_note_load(&load, nfs_finished_gpu_ms, period);
+        if (!load.limited || !cadence.count) {
+            int next = load.limited &&
+                NSProcessInfo.processInfo.thermalState >= NSProcessInfoThermalStateSerious ? (load.pressure ? 1 : 2) : 4;
+            if (next != ceiling) MLOG("NFS: thermal midpoint limit %d/4, GPU %.2f ms", next, nfs_finished_gpu_ms);
+            nfs_midpoint_limit(&cadence, ceiling, next);
+            ceiling = next;
+        }
+        // A short drawable wait can follow a long one. Include both
+        // intervals in the cadence window even when synthesis is skipped.
+        if (!classic_fg_admit_limit(&cadence, dt, period, ceiling)) can_gen = 0;
+#else
+#ifdef DM_ARCEUS_V262144_INPUTS
+        extern int dm_arceus_elapsed_clock(void);
+        if (cw == 1920 && ch == 1080 && dm_arceus_elapsed_clock()) {
+            int prior = cadence.quota;
+            unsigned us = atomic_load_explicit(&classic_midpoint_us, memory_order_relaxed);
+            if (!classic_fg_elapsed_pair(&cadence, can_gen ? dt : 0, us)) can_gen = 0;
+            if (prior != cadence.quota) MLOG("frame generation: elapsed clock, %d/4 midpoints, GPU %u us", cadence.quota, us);
+        } else
+#endif
         if (!classic_fg_admit(&cadence, can_gen ? dt : 0, period)) can_gen = 0;
+#endif
     } else cadence = (classic_fg_cadence){0};
 #endif
     id<MTLCommandBuffer> fcb = [g_q commandBuffer];
@@ -495,7 +624,7 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
         oot_fgw_disp(ce, OOT_FGW_DOWN2, cur->pyr[l - 1], cur->pyr[l], nil, nil, nil, nil, -1, g_oot_fgw_lw[l], g_oot_fgw_lh[l]);
     }
 
-    int did_gen = 0;
+    int did_gen = 0, direct_output = 0;
     id<CAMetalDrawable> dr_gen = nil;
     if (can_gen) {
         int top = 0;
@@ -521,7 +650,17 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
         oot_fgw_disp(ce, OOT_FGW_PIN, g_oot_fgw_mvf, g_oot_fgw_conf, g_oot_fgw_mvp, nil, nil, nil, -1, g_oot_fgw_lw[0], g_oot_fgw_lh[0]);
         id<MTLTexture> p2_tex = (prev2->seq && prev2->seq + 2 == seq && prev2->tex && prev2->fmt == raw.pixelFormat && prev2->w == cw && prev2->h == ch) ? prev2->tex : prev->tex;
         oot_fgw_disp(ce, OOT_FGW_PICK, prev->tex, cur->tex, g_oot_fgw_mvp, g_oot_fgw_msel, nil, cur->params, 6, g_oot_fgw_msel.width, g_oot_fgw_msel.height);
-        oot_fgw_disp(ce, OOT_FGW_INTERP, prev->tex, cur->tex, g_oot_fgw_msel, cur->gen, p2_tex, nil, -1, cw, ch);
+        id<MTLTexture> output = cur->gen;
+#ifdef NFS_BND2_CHAIN
+        dr_gen = [layer nextDrawable];
+        if (classic_direct_midpoint(3 + k) && nfs_direct_output(dr_gen.texture, cur->fmt, cw, ch)) {
+            output = dr_gen.texture;
+            direct_output = 1;
+            static int logged;
+            if (!logged++) MLOG("NFS: native midpoint directly to drawable %lux%lu", (unsigned long)cw, (unsigned long)ch);
+        }
+#endif
+        oot_fgw_disp(ce, OOT_FGW_INTERP, prev->tex, cur->tex, g_oot_fgw_msel, output, p2_tex, nil, -1, cw, ch);
         did_gen = 1;
     }
     [ce endEncoding];
@@ -535,8 +674,10 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
 #if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
         ++without_display;
 #endif
+#ifndef NFS_BND2_CHAIN
         dr_gen = [layer nextDrawable];
-        if (dr_gen && present_encode_m4(fcb, cur->gen, dr_gen.texture, NULL, 3 + k)) {
+#endif
+        if (dr_gen && (direct_output || present_encode_m4(fcb, cur->gen, dr_gen.texture, NULL, 3 + k))) {
             presented = 1;
 #if !TARGET_OS_SIMULATOR
             [dr_gen addPresentedHandler:classic_track_drawable(^(id<MTLDrawable> d) {

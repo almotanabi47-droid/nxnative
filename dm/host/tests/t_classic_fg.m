@@ -13,6 +13,12 @@
 #define classic_track_command(b) (b)
 #define classic_track_drawable(b) (b)
 static id<MTLDevice> g_dev;
+#ifdef DM_ARCEUS_V262144_INPUTS
+int dm_arceus_elapsed_clock(void) { return 1; }
+#endif
+#ifdef NFS_BND2_CHAIN
+static _Atomic int g_origin_ll;
+#endif
 static id<MTLCommandQueue> g_q;
 static dispatch_group_t group;
 static uint64_t now_ns(void) { return clock_gettime_nsec_np(CLOCK_UPTIME_RAW); }
@@ -43,7 +49,11 @@ static double fg_time(void) { return test_time ? test_time : CACurrentMediaTime(
 #include "oot16/nvn_fg_legacy.inc"
 #undef CACurrentMediaTime
 
+#if defined(NFS_BND2_CHAIN) && defined(TEST_NFS_DOCKED)
+enum { W = 1920, H = 1080, SW = 1920, SH = 1080 };
+#else
 enum { W = 1280, H = 720, SW = 1920, SH = 1080 };
+#endif
 static uint32_t pixels[SH][SW];
 static void finish(id<MTLCommandBuffer> cb) {
     [cb commit];
@@ -91,9 +101,75 @@ int main(void) {
         int emitted = 0;
         for (int i = 0; i < 12; ++i) emitted += classic_fg_admit(&c, .021, period);
         assert(emitted == 3);
+        classic_fg_cadence elapsed = {0};
+        assert(classic_fg_elapsed_pair(&elapsed, 0, 0)); // first snapshot has no predecessor
+        for (int i = 0; i < 120; ++i)
+            assert(classic_fg_elapsed_pair(&elapsed, 1./46, 6500));
+        for (int i = 0; i < 24; ++i)
+            classic_fg_elapsed_pair(&elapsed, .032, 11000);
+        assert(elapsed.quota == 1);
+        for (int i = 0; i < 36; ++i)
+            classic_fg_elapsed_pair(&elapsed, .022, 8000);
+        assert(elapsed.quota == 1);
+        for (int i = 0; i < 36; ++i)
+            classic_fg_elapsed_pair(&elapsed, .020, 6500);
+        assert(elapsed.quota == 4);
+        assert(classic_fg_elapsed_pair(&elapsed, .15, 10000));
+        assert(!elapsed.count && !elapsed.phase);
+        for (int i = 0; i < 108; ++i) classic_fg_admit(&c, period, period);
+        assert(c.quota == 4);
+        int limited = 0;
+        for (int i = 0; i < 120; ++i)
+            limited += classic_fg_admit_limit(&c, period, period, 2);
+        assert(limited == 60 && c.quota == 2);
         for (int i = 0; i < 108; ++i) classic_fg_admit(&c, period, period);
         assert(c.quota == 4);
 #endif
+#ifdef NFS_BND2_CHAIN
+        MTLTextureDescriptor *present = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatBGRA8Unorm width:W height:H mipmapped:NO];
+        present.usage = MTLTextureUsageShaderWrite | MTLTextureUsageRenderTarget;
+        id<MTLTexture> target = [g_dev newTextureWithDescriptor:present];
+        assert(nfs_direct_output(target, MTLPixelFormatRGBA8Unorm, W, H));
+        assert(!nfs_direct_output(nil, MTLPixelFormatRGBA8Unorm, W, H));
+        assert(!nfs_direct_output(target, MTLPixelFormatRGBA8Unorm_sRGB, W, H));
+        assert(!nfs_direct_output(target, MTLPixelFormatRGBA8Unorm, W-1, H));
+        atomic_store(&g_origin_ll, 1);
+        assert(!nfs_direct_output(target, MTLPixelFormatRGBA8Unorm, W, H));
+        atomic_store(&g_origin_ll, 0);
+        present.usage = MTLTextureUsageRenderTarget;
+        assert(!nfs_direct_output([g_dev newTextureWithDescriptor:present], MTLPixelFormatRGBA8Unorm, W, H));
+        nfs_fg_load load = {0};
+        // Real 1080p road and night timings. Isolated spikes and incomplete
+        // GPU timestamps must not change the generation cadence.
+        for (int i = 0; i < 300; ++i) {
+            nfs_note_load(&load, i % 12 ? 9.5 : 20.1, period);
+            assert(!load.limited && !load.pressure);
+        }
+        for (int i = 0; i < 12; ++i) nfs_note_load(&load, 15.6, period);
+        assert(load.limited && load.pressure);
+        for (int i = 0; i < 300; ++i) nfs_note_load(&load, -1, period);
+        assert(load.pressure);
+        for (int i = 0; i < 59; ++i) nfs_note_load(&load, 12.4, period);
+        assert(load.pressure);
+        nfs_note_load(&load, 12.4, period);
+        assert(!load.pressure && load.limited);
+        for (int i = 0; i < 300; ++i) nfs_note_load(&load, 12.4, period);
+        assert(load.limited && !load.count && !load.recovery);
+        for (int i = 0; i < 179; ++i) nfs_note_load(&load, 9.5, period);
+        assert(load.limited);
+        nfs_note_load(&load, 9.5, period);
+        assert(!load.limited && !load.pressure);
+        c = (classic_fg_cadence){.quota = 1, .phase = 3, .count = 11, .elapsed = .20};
+        nfs_midpoint_limit(&c, 2, 2);
+        assert(c.count == 11 && c.quota == 1);
+        nfs_midpoint_limit(&c, 2, 4);
+        assert(c.count == 0 && c.phase == 0 && c.elapsed == 0);
+        for (int i = 0; i < 60; ++i) assert(classic_fg_admit(&c, period, period));
+#endif
+#if defined(NFS_BND2_CHAIN) || defined(DM_ARCEUS_V262144_INPUTS)
+        // Both 60 Hz titles use the compact grid even on the first frame.
+        for (int budgeted = 2; budgeted < modes; ++budgeted) {
+#else
         for (int budgeted = 0; budgeted < modes; ++budgeted) {
           if (budgeted == 2) {
             // Start a fresh offscreen sequence before the no-drawable watchdog expires.
@@ -114,6 +190,7 @@ int main(void) {
 #endif
             assert(atomic_load(&g_oot_fg_budgeted));
           }
+#endif
           uint64_t start_seq = g_oot_fg_seq;
           for (int i = 0; i < 12; i++) @autoreleasepool {
             int x0 = 200 + i*16;
@@ -138,9 +215,20 @@ int main(void) {
             assert(!classic_direct_midpoint(0) && !classic_direct_midpoint(2));
             assert(classic_direct_midpoint(3) == (budgeted == 2));
 #endif
+#if defined(NFS_BND2_CHAIN) || defined(DM_ARCEUS_V262144_INPUTS)
+            assert(g_oot_fgw_msel.width == W/(budgeted == 2 ? 8 : budgeted ? 4 : 2));
+#else
             assert(g_oot_fgw_msel.width == W/(budgeted ? 4 : 2));
+#endif
             oot_fg_slot *slot = &g_oot_fg_ring[g_oot_fg_seq % OOT_FG_RING];
             assert(slot->w == W && slot->h == H);
+#if defined(NFS_BND2_CHAIN) || defined(DM_ARCEUS_V262144_INPUTS)
+            assert(!classic_committed_snapshot(g_oot_fg_seq));
+            assert(classic_committed_snapshot(g_oot_fg_seq - 1) == slot->tex);
+            slot->seq = 0;
+            assert(!classic_committed_snapshot(g_oot_fg_seq - 1));
+            slot->seq = g_oot_fg_seq;
+#endif
             id<MTLCommandBuffer> cb = [g_q commandBuffer];
             if (!i) { finish(cb); continue; }
             id<MTLBlitCommandEncoder> enc = [cb blitCommandEncoder];

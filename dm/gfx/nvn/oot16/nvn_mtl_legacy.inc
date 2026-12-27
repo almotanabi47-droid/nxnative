@@ -2992,10 +2992,16 @@ void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     if (!mtl_addr(dst, n, &db, &dof)) MDIE("缓冲填充地址不在任何内存池内 dst=%#llx n=%#llx", (unsigned long long)dst, (unsigned long long)n);
     uint8_t b0 = (uint8_t)value;
     if (value == (uint32_t)b0 * 0x01010101u) { [blit_buf(0, 0, dst, dst + n) fillBuffer:(__bridge id<MTLBuffer>)db range:NSMakeRange(dof, n) value:b0]; return; }
-    enum { PAT = 0x10000 }; static __strong id<MTLBuffer> pat; static uint32_t pat_v; static int pat_ok;
-    if (!pat_ok || pat_v != value) { uint32_t *tmp = malloc(PAT); for (unsigned i = 0; i < PAT / 4; i++) tmp[i] = value;
-        pat = [g_dev newBufferWithBytes:tmp length:PAT options:MTLResourceStorageModeShared]; free(tmp); pat_v = value; pat_ok = 1; res_add(pat); }
-    for (uint64_t off = 0; off < n; off += PAT) { uint64_t k = n - off < PAT ? n - off : PAT; enc_b_copy_buffer(blit_buf(0, 0, dst + off, dst + off + k), pat, 0, (__bridge id<MTLBuffer>)db, dof + off, k); }
+    // Keep each pattern alive for its submission, without permanently registering a buffer per change.
+    enum { PAT = 64 << 10 };
+    size_t len = n < PAT ? (size_t)n : PAT;
+    id<MTLBuffer> pat;
+    size_t po = arena_alloc(len, &pat);
+    memset_pattern4((uint8_t *)pat.contents + po, &value, len);
+    for (uint64_t off = 0; off < n; off += PAT) {
+        uint64_t k = n - off < PAT ? n - off : PAT;
+        enc_b_copy_buffer(blit_buf(0, 0, dst + off, dst + off + k), pat, po, (__bridge id<MTLBuffer>)db, dof + off, k);
+    }
 }
 
 static void post(post_op o) {
@@ -3314,7 +3320,7 @@ static int fmt_compressed(int f) { return (f >= 0x41 && f <= 0x50) || (f >= 0x79
 static int fmt_depth(int f) { return f >= 0x31 && f <= 0x36; }
 typedef struct { MTLPixelFormat a, b; } pfv_pair;
 // Metal's BC enum names are SDK-gated to iOS 16.4 even though the numeric
-// pixel-format ABI is stable. The 16.1 build never creates them: no_bc()
+// pixel-format ABI is stable. On a 16.1 runtime no_bc()
 // routes every BC upload through nvn_bcdec first.
 enum {
     DM_MTL_BC1 = 130, DM_MTL_BC1_SRGB = 131,
@@ -3866,27 +3872,7 @@ static uint64_t full_hash(const uint8_t *m, uint64_t n) { uint64_t h = 146959810
 #define NVN_CPU_CACHE_LOG MLOG
 #include "nvn_cpu_decode_cache.h"
 
-// BC6H and BC7 use a CPU fallback on older Metal devices. Each 4-row
-// strip is independent after deswizzling. Only fan out large, private
-// staging copies. Join before publishing the cache entry or encoding a blit.
-static int legacy_decode_staged(uint32_t fmt, const uint8_t *src, size_t pitch,
-                                uint32_t w, uint32_t h, uint8_t *dst, size_t dpitch) {
-    if (fmt < 0x4d || fmt > 0x50 || (uint64_t)w * h < 65536 || h < 16)
-        return nvn_bc_decode(fmt, src, pitch, w, h, dst, dpitch);
-    const size_t rows = ((size_t)h + 3) / 4;
-    const size_t tasks = 4;
-    int status[4] = {0};
-    int *results = status;
-    dispatch_apply(tasks, DISPATCH_APPLY_AUTO, ^(size_t i) {
-        const size_t begin = rows * i / tasks;
-        const size_t end = rows * (i + 1) / tasks;
-        const size_t limit = end == rows ? h : end * 4;
-        results[i] = nvn_bc_decode(fmt, src + begin * pitch, pitch, w,
-                                   (uint32_t)(limit - begin * 4), dst + begin * 4 * dpitch, dpitch);
-    });
-    for (size_t i = 0; i < tasks; ++i) if (status[i]) return status[i];
-    return 0;
-}
+#include "../legacy/nvn_bc_upload.h"
 #undef NVN_CPU_CACHE_LOG
 // The GPU does not support BC compressed formats (A15 / A16 etc.). BC1-3 are
 // transcoded block-for-block to ASTC 4x4; the remaining BC formats are created
@@ -3894,11 +3880,7 @@ static int legacy_decode_staged(uint32_t fmt, const uint8_t *src, size_t pitch,
 static int no_bc(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_TEST_NO_BC");
-#if TARGET_OS_IPHONE && __IPHONE_OS_VERSION_MIN_REQUIRED < 160400
-        v = 1;
-#else
-        v = (e && *e && strcmp(e, "0")) || ![g_dev supportsBCTextureCompression];
-#endif
+        v = nvn_needs_bc_fallback(g_dev, e);
         if (v) MLOG("GPU BC compression is unavailable%s: transcode BC1-3 to ASTC 4x4 and decompress the remaining BC formats",
                     e && *e && strcmp(e, "0") ? " (forced by DM_TEST_NO_BC)" : ""); }
     return v;
@@ -4959,7 +4941,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                     uint8_t *cb = malloc(pitch * rows * z);
                     if (!cb || nvn_deswizzle(&t->d, l, y, decode_source, cb, pitch)) { decoded_ok = 0; free(cb); RED_ONCE(9, "texture deswizzle failed for format %#x target %d", t->d.format, t->d.target); break; }
                     for (uint32_t zi = 0; zi < z; zi++)
-                        if (legacy_decode_staged(t->d.format, cb + zi * pitch * rows, pitch, w, h, decode_target + off + zi * up * h, up)) {
+                        if (nvn_bc_upload_decode(t->d.format, cb + zi * pitch * rows, pitch, w, h, decode_target + off + zi * up * h, up)) {
                             decoded_ok = 0;
                             memset(decode_target + off + zi * up * h, 0, up * h);
                         }

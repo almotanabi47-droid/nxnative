@@ -330,6 +330,8 @@ def stage_signed_update(framework, conf, work, minimum, *, gl_extensions=None):
             extra.extend(stage_gl_extension(app, title, directory))
         if manifest.get('title_id') == '0100B3F000BE2000' and manifest.get('chain') == 'b-a3a5cfdab59c':
             extra.extend(stage_pokken_stages(arc, prefix, manifest, app, conf.get('pokken_nx')))
+        if manifest.get('title_id') == '010029B0118E8000':
+            extra.extend(stage_nfs(arc, prefix, manifest, app, conf.get('nfs_bundle')))
         old_info = app / 'Info.plist'
         old_info.write_bytes(plistlib.dumps(dict(original, CFBundleVersion=conf['app_version'])))
         shutil.copy2(profile, app / 'embedded.mobileprovision')
@@ -541,6 +543,74 @@ def verify_za_resources(bridge, target, manifest, framework):
         check(link_file_digest(bridge, path) == expected, 'Z-A table mismatch: ' + name)
 
 
+def verify_nfs_base(archive, prefix, manifest, app):
+    title = '010029B0118E8000'
+    check(manifest.get('title_id') == title and manifest.get('min_os') == '16.1'
+          and manifest.get('package_version') == 'v196608' and manifest.get('chain') == 'b-a3a5cfdab59c'
+          and manifest.get('framework') == f'DmGame{title}.framework'
+          and manifest.get('modules') == ['main', 'subsdk1', 'sdk'], 'Unexpected Hot Pursuit build')
+    rel = f'GameResources/{title.lower()}/Resources/'
+    root = app / rel
+    table = archive.read(prefix + rel + 'dm/shader_map.tsv')
+    check(hashlib.sha256(table).hexdigest() == '17136808c1045cc81bde8b664af267fb7dd5a0da571b99d678fe50d66ad6ffb1'
+          and (root / 'dm/shader_map.tsv').read_bytes() == table, 'Hot Pursuit base map mismatch')
+    stamp = archive.read(prefix + rel + 'msl/b-a3a5cfdab59c/inputs.tsv')
+    check(hashlib.sha256(stamp).hexdigest() == '2b410f0f08200adcc118ee063ca1842979a30d651ed97805dfa0d29bbf8f9b05'
+          and (root / 'msl/b-a3a5cfdab59c/inputs.tsv').read_bytes() == stamp, 'Hot Pursuit base inputs mismatch')
+    return root
+
+
+def verify_nfs_image(folder):
+    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / 'dm/tools'))
+    try:
+        from romfs_image import read_index
+    finally:
+        sys.path.pop(0)
+    index, image = folder / 'bnd2.json', folder / 'bnd2.img'
+    digest = '54aedecad97540e6608acb1309e805de64d83771072eb08079a25406fd92b027'
+    check(index.is_file() and image.is_file() and not index.is_symlink() and not image.is_symlink()
+          and sha(index) == digest, 'Hot Pursuit stage mismatch')
+    records = read_index(image)
+    with image.open('rb') as f:
+        def data(name):
+            check(name in records, "Missing BND2 shader member")
+            directory, offset, size = records[name]
+            check(not directory and 0 < size <= 8 * 1024 * 1024, 'Invalid BND2 shader size')
+            f.seek(offset)
+            result = f.read(size)
+            check(len(result) == size, 'Truncated BND2 shader')
+            return result
+        check(data('inputs.tsv') == f'010029B0118E8000 3fa577586319 {digest}\n'.encode(), 'Hot Pursuit stamp mismatch')
+        stages = json.loads(index.read_bytes())
+        for name in records:
+            check(name == 'inputs.tsv' or (name[:16] in stages and re.fullmatch(
+                r'[0-9a-f]{16}_b(?:[a-z]*|_np)\.(?:json|metallib)', name)), 'Unknown BND2 member')
+        for key, stage in stages.items():
+            meta = json.loads(data(key + '_b.json'))
+            check(meta['key'] == key + '_b' and meta['chain'] == '3fa577586319'
+                  and meta['stage'] == {'vertex': 'vs', 'pixel': 'ps'}[stage], 'Hot Pursuit reflection mismatch')
+            for suffix in ('_b', '_b_np' if stage == 'vertex' else '_bx'):
+                check(data(key + suffix + '.metallib').startswith(b'MTLB'), 'Invalid BND2 library')
+
+
+def stage_nfs(archive, prefix, manifest, app, bundle):
+    root = verify_nfs_base(archive, prefix, manifest, app)
+    folder = root / 'msl'
+    files = [folder / 'bnd2.img', folder / 'bnd2.json']
+    extra = []
+    if not any(f.exists() or f.is_symlink() for f in files):
+        if not bundle:
+            # A 686-stage baseline cannot load the extended prewarm list.
+            return extra
+        tool = Path(__file__).resolve().parents[1] / 'dm/ios/tools/export_nfs_stages.py'
+        command(sys.executable, str(tool), str(bundle), str(root / 'dm/shader_map.tsv'), str(folder))
+        extra.extend(files)
+    verify_nfs_image(folder)
+    if seed_classic_profile(root / 'dm', '010029B0118E8000'):
+        extra.append(root / 'dm/pso_manifest.tsv')
+    return extra
+
+
 def pokken_stage_chain(resources):
     if (resources / 'msl/b-1deb92fd5515/drp.json').is_file():
         return '1deb92fd5515'
@@ -566,12 +636,29 @@ def stage_pokken_stages(archive, prefix, manifest, app, nx):
 
 
 def seed_pokken_profile(folder):
+    return seed_classic_profile(folder, '0100B3F000BE2000')
+
+
+# Only replace shipped profiles for the exact same title. A locally learned
+# profile, even one with the same header or record count, must survive.
+NFS_SEED_632 = '515ad171b5b8c505f66e7204e66bf573a1cb3ef564c1466ed46a8f46f16f5a43'
+NFS_SEED_631 = '9276027c68465b0c29949b2a0c772cb2b46e4bbe89cf786473cdeea5f17be7ff'
+NFS_SEED_628 = 'e350d169c401d9f08973aa3ecef2eb243afb94a5f85db7778cd6a09fd958c8b0'
+NFS_SEED_627 = '0b36f69aab7a6e63247786234460936ddc1d2a4dcd95c240ef5ec4f3d0a8ad05'
+NFS_SEED_626 = '985343e5a21f01d1bc367876ce40a5899a0a1280a870464427b8c1d50a17a3c3'
+NFS_SEED_625 = '6ab9372579ba85c23efeeb9e739fac23b24f9e71d02dab128c66f5766ec63e5c'
+
+
+def seed_classic_profile(folder, title):
     path = folder / 'pso_manifest.tsv'
     compressed = folder / 'pso_manifest.tsv.gz'
     if (path.is_symlink() or not path.is_file() or compressed.exists()
-            or compressed.is_symlink() or sha(path) != EMPTY_PROFILE):
+            or compressed.is_symlink()):
         return False
-    seed = Path(__file__).resolve().parents[1] / 'dm/ios/prewarm/0100B3F000BE2000.tsv.gz'
+    digest = sha(path)
+    if digest != EMPTY_PROFILE and not (title == '010029B0118E8000' and digest in (NFS_SEED_625, NFS_SEED_626, NFS_SEED_627, NFS_SEED_628, NFS_SEED_631, NFS_SEED_632)):
+        return False
+    seed = Path(__file__).resolve().parents[1] / 'dm/ios/prewarm' / (title + '.tsv.gz')
     path.write_bytes(gzip.decompress(seed.read_bytes()))
     return True
 
@@ -851,6 +938,11 @@ def install(signed, runtime, conf, work):
         say('Checking the existing game image without transferring it')
         body = bridge.job('sha256sum < ' + Q(romfs), bridge.send(b'\n')).split()[0]
         check(body == expected, 'Existing RomFS is missing or differs from this build')
+    elif title == '010029b0118e8000':
+        with zipfile.ZipFile(conf['baseline_ipa']) as archive:
+            root = verify_nfs_base(archive, prefix, manifest, work / 'signed-app' / prefix)
+            if (root / 'msl/bnd2.img').exists():
+                verify_nfs_image(root / 'msl')
     elif title == '0100b3f000be2000':
         with zipfile.ZipFile(conf['baseline_ipa']) as archive:
             verify_pokken_stages(archive, prefix, manifest, work / 'signed-app' / prefix)

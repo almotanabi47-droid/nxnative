@@ -9,7 +9,13 @@ static void quiet_log(const char *fmt, ...) { (void)fmt; }
 #define NVN_CPU_CACHE_BUDGET 512u
 #define NVN_CPU_CACHE_SOURCE_MAX 128u
 #define NVN_CPU_CACHE_DECODED_MAX 384u
+static size_t available = (size_t)-1;
+#define NVN_CPU_CACHE_HEADROOM() available
+#ifdef DM_TEST_CLASSIC_DECODE
+#include "../nvn/legacy/nvn_cpu_decode_cache.h"
+#else
 #include "../nvn/nvn_cpu_decode_cache.h"
+#endif
 #include "../tex/nvn_bcdec.h"
 
 static void decode(nvn_cpu_decode_ticket *t) {
@@ -24,7 +30,22 @@ int main(void) {
     nvn_cpu_decode_key k = {.serial=1,.source_bytes=16,.decoded_bytes=64,.mem=live,.pool=live,
         .desc={.target=1,.format=0x4e,.flags=4,.width=4,.height=4,.depth=1,.levels=1}};
     unsetenv("DM_NVN_CPU_DECODE_CACHE");
-    nvn_cpu_decode_ticket t=nvn_cpu_decode_begin(0,&k); assert(!t.entry);
+    nvn_cpu_decode_ticket t=nvn_cpu_decode_begin(0,&k);
+    assert(t.entry && !t.hit);
+    decode(&t);
+    assert(nvn_cpu_decode_begin(1,&k).hit);
+    available=3*NVN_CPU_CACHE_BUDGET;
+    assert(!nvn_cpu_decode_begin(2,&k).entry && !g_cpu_decode_cache.bytes);
+    available=6*NVN_CPU_CACHE_BUDGET;
+    assert(!nvn_cpu_decode_begin(3,&k).entry);
+    available=9*NVN_CPU_CACHE_BUDGET;
+    k.desc.format=0x49;
+    assert(!nvn_cpu_decode_begin(4,&k).entry);
+    k.desc.format=0x50;
+    t=nvn_cpu_decode_begin(5,&k);
+    assert(t.entry && !t.hit);
+    nvn_cpu_decode_finish(&t,0);
+    k.desc.format=0x4e;
     setenv("DM_NVN_CPU_DECODE_CACHE","1",1);
     t=nvn_cpu_decode_begin(1,&k); assert(t.entry && !t.hit && t.source!=live);
     memset(live,0x80,sizeof live); // A real write after the source snapshot.

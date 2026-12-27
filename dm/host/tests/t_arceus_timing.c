@@ -2,7 +2,9 @@
 // render rates must advance the same simulated second, including missed frames.
 #include <assert.h>
 #include <sys/mman.h>
+#define DM_ARCEUS_V262144_INPUTS 1
 #include "../hle.h"
+#include "../observation_arg.h"
 #include <math.h>
 #include <stdatomic.h>
 #include "../hle_arceus_timing.inc"
@@ -18,6 +20,13 @@ int gate_obs_present(int id) { return have && id == OBS_ARCEUS_TIMING; }
 static void registers(uint64_t *r) { for (int i = 0; i < 31; i++) r[i] = 0x123400 + i; }
 int main(int argc, char **argv) {
     assert(argc == 2);
+    assert(dm_observation_arg(2079) == (8 << 8 | OBS_ARCEUS_ASPECT));
+    assert(dm_observation_arg(32) == OBS_ARCEUS_HUD);
+    assert(dm_observation_arg(35) == OBS_ARCEUS_TIMING);
+    assert(dm_observation_arg(291) == (1 << 8 | OBS_ARCEUS_TIMING));
+    assert(dm_observation_arg(547) == (2 << 8 | OBS_ARCEUS_TIMING));
+    assert(dm_observation_arg(36) == OBS_ARCEUS_TASK_TRACE);
+    assert(dm_observation_arg(30) == 30);
     setenv("DM_ARCEUS_FPS", argv[1], 1);
     module_t *m = modules;
     strcpy(m->name, "main"); strcpy(m->build_id, "aee8f150dda1b5a838806e1a5ea6827a");
@@ -28,12 +37,14 @@ int main(int argc, char **argv) {
     dm_arceus_timing_init(); assert(!g_arceus_time_base);
     have = 1; m->build_id[0] = '0'; dm_arceus_timing_init(); assert(!g_arceus_time_base); m->build_id[0] = 'a';
     *duration = 42; dm_arceus_timing_init(); assert(!g_arceus_time_base); *duration = 33333334;
+    assert(!dm_arceus_elapsed_clock());
     dm_arceus_timing_init();
     int target = !strcmp(argv[1], "120") ? 120 : !strcmp(argv[1], "60") ? 60 : !strcmp(argv[1], "30") ? 30 : 0;
     if (target != 30 && target != 60 && target != 120) { assert(!g_arceus_time_base); puts("PASS: Arceus native/invalid target stays untouched"); return 0; }
     const char *framegen = getenv("DM_FRAMEGEN");
     if (framegen && !strcmp(framegen, "opticalflow") && target > 60) target = 60;
     assert(g_arceus_time_base == m->base);
+    assert(dm_arceus_elapsed_clock() == (target == 60));
     const char *interval = getenv("DM_PRESENT_INTERVAL");
     assert(interval && !strcmp(interval, "display"));
     assert(atoi(getenv("DM_PRESENT_HZ")) == target);

@@ -1485,10 +1485,16 @@ void mtl_sub_fill(uint64_t dst, uint64_t n, uint32_t value) {
     if (!mtl_addr(dst, n, &db, &dof)) MDIE("缓冲填充地址不在任何内存池内 dst=%#llx n=%#llx", (unsigned long long)dst, (unsigned long long)n);
     uint8_t b0 = (uint8_t)value;
     if (value == (uint32_t)b0 * 0x01010101u) { [blit_buf(0, 0, dst, dst + n) fillBuffer:(__bridge id<MTLBuffer>)db range:NSMakeRange(dof, n) value:b0]; return; }
-    enum { PAT = 0x10000 }; static __strong id<MTLBuffer> pat; static uint32_t pat_v; static int pat_ok;
-    if (!pat_ok || pat_v != value) { uint32_t *tmp = malloc(PAT); for (unsigned i = 0; i < PAT / 4; i++) tmp[i] = value;
-        pat = [g_dev newBufferWithBytes:tmp length:PAT options:MTLResourceStorageModeShared]; free(tmp); pat_v = value; pat_ok = 1; res_add(pat); }
-    for (uint64_t off = 0; off < n; off += PAT) { uint64_t k = n - off < PAT ? n - off : PAT; enc_b_copy_buffer(blit_buf(0, 0, dst + off, dst + off + k), pat, 0, (__bridge id<MTLBuffer>)db, dof + off, k); }
+    // Keep each pattern alive for its submission, without permanently registering a buffer per change.
+    enum { PAT = 64 << 10 };
+    size_t len = n < PAT ? (size_t)n : PAT;
+    id<MTLBuffer> pat;
+    size_t po = arena_alloc(len, &pat);
+    memset_pattern4((uint8_t *)pat.contents + po, &value, len);
+    for (uint64_t off = 0; off < n; off += PAT) {
+        uint64_t k = n - off < PAT ? n - off : PAT;
+        enc_b_copy_buffer(blit_buf(0, 0, dst + off, dst + off + k), pat, po, (__bridge id<MTLBuffer>)db, dof + off, k);
+    }
 }
 
 static void post(post_op o) {
@@ -1733,7 +1739,7 @@ static int fmt_compressed(int f) { return (f >= 0x41 && f <= 0x50) || (f >= 0x79
 static int fmt_depth(int f) { return f >= 0x31 && f <= 0x36; }
 typedef struct { MTLPixelFormat a, b; } pfv_pair;
 // Metal's BC enum names are SDK-gated to iOS 16.4 even though the numeric
-// pixel-format ABI is stable. The 16.1 build never creates them: no_bc()
+// pixel-format ABI is stable. On a 16.1 runtime no_bc()
 // routes every BC upload through nvn_bcdec first.
 enum {
     DM_MTL_BC1 = 130, DM_MTL_BC1_SRGB = 131,
@@ -1945,11 +1951,7 @@ static uint64_t full_hash(const uint8_t *m, uint64_t n) { uint64_t h = 146959810
 static int no_bc(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_TEST_NO_BC");
-#if TARGET_OS_IPHONE && __IPHONE_OS_VERSION_MIN_REQUIRED < 160400
-        v = 1;
-#else
-        v = (e && *e && strcmp(e, "0")) || ![g_dev supportsBCTextureCompression];
-#endif
+        v = nvn_needs_bc_fallback(g_dev, e);
         if (v) MLOG("GPU BC compression is unavailable%s: transcode BC1-3 to ASTC 4x4 and decompress the remaining BC formats",
                     e && *e && strcmp(e, "0") ? " (forced by DM_TEST_NO_BC)" : ""); }
     return v;
@@ -2598,8 +2600,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                     if (!cb || nvn_deswizzle(&t->d, l, y, decode_source, cb, pitch)) { decoded_ok = 0; free(cb); RED_ONCE(9, "texture deswizzle failed for format %#x target %d", t->d.format, t->d.target); break; }
                     for (uint32_t zi = 0; zi < z; zi++)
                         if (nvn_bc_upload_decode(t->d.format, cb + zi * pitch * rows, pitch, w, h,
-                                                 decode_target + off + zi * up * h, up,
-                                                 DM_GAME_PROGRAM_ID == 0x010051400B17A000ull)) {
+                                                 decode_target + off + zi * up * h, up)) {
                             decoded_ok = 0;
                             memset(decode_target + off + zi * up * h, 0, up * h);
                         }
@@ -3474,9 +3475,16 @@ static int g_defer_replaying;
 static void fz_end(void);   // Wrap-up of the readable-tile pass merge (defined before draw)
 static void defer_fallback(void);
 // DM_NVN_ENC_LABEL=1: label every render encoder with 'p<index of the render pass within the frame> <width>x<height> <first 8 digits of the first draw's fragment key> d<draw count>'; in Instruments (xctrace Game Performance / Metal System Trace)
-// the encoder track and the GPU interval table carry this name directly, and shader_map.tsv maps it back to the shader; off by default (one string allocation per pass)
+// the encoder track and the GPU interval table carry this name directly, and shader_map.tsv maps it back to the shader; opt in to avoid formatting a signpost for every draw.
 static int g_el_w, g_el_h, g_el_draws; static char g_el_key[12], g_el_attachment[112];
-static int enc_label_on(void) { static int v = -1; if (v < 0) { const char *e = getenv("DM_NVN_ENC_LABEL"); v = e ? atoi(e) : 1; } return v; }
+static int enc_label_on(void) {
+    static int enabled = -1;
+    if (enabled < 0) {
+        const char *e = getenv("DM_NVN_ENC_LABEL");
+        enabled = e && atoi(e) > 0;
+    }
+    return enabled;
+}
 static void ghost_flush(void);
 static void za_atomic_sync_end(void);
 static void zero_image_sync_end(void);
@@ -3944,6 +3952,7 @@ static pthread_mutex_t g_rmu = PTHREAD_MUTEX_INITIALIZER;
 static NSMutableDictionary<NSString *, NSString *> *g_shmap;
 static NSString *g_msl_dir;
 #include "nvn_pokken_stages.h"
+#include "nvn_nfs_stages.h"
 #ifdef POKKEN_DRP_CHAIN
 #include "nvn_pokken_matrix.h"
 #endif
@@ -3994,6 +4003,8 @@ static void shmap_load(void) {
     }
 #ifdef POKKEN_DRP_CHAIN
     pokken_load_stages();
+#elif defined(NFS_BND2_CHAIN)
+    nfs_load_stages(txt);
 #endif
     MLOG("着色器路线 B（Switch 原版翻译）：映射表 %lu 条（%s），metallib 目录 %s", (unsigned long)g_shmap.count, path.UTF8String, g_msl_dir.UTF8String);
     pso_learning_start();
@@ -4003,6 +4014,9 @@ static void shmap_load(void) {
 @interface NvShader : NSObject { @public id<MTLFunction> fn, tf_fn, fn_d, fn_u; uint16_t tf_stride[4]; BOOL tf_capture_args; nvn_refl rf; id<MTLArgumentEncoder> ae; NSUInteger arg_len; int stage, range_ro, read_only_slot0, afr, depth_out, has_dual, specialized, slice_variant, zero_image_variant, zero_image_aid, zero_image_reg, zero_image_format; const char *builtin; uint64_t logged; char key[24]; id<MTLBuffer> c1buf; uint64_t c1_gpu; size_t c1off;
 #ifdef POKKEN_DRP_CHAIN
     BOOL matrix64;
+#endif
+#ifdef NFS_BND2_CHAIN
+    BOOL skip_texture_prep;
 #endif
     id<MTLFunction> nonpoint_fn; id<MTLLibrary> nonpoint_lib; NSError *nonpoint_error; int nonpoint_tried;
     id<MTLFunction> min_reduction_fn; id<MTLLibrary> min_reduction_lib; int min_reduction_tried, min_reduction_last, min_reduction_notes;
@@ -4159,7 +4173,11 @@ static NvShader *shader_load(NSString *pc, int stage) {
     NSString *folder = stage_directory(pc);
     NSString *expected = @(NVN_INPUT_CHAIN);
 #ifdef POKKEN_DRP_CHAIN
-    if (folder != g_msl_dir) expected = g_drp_chain;
+    BOOL supplemental = folder != g_msl_dir;
+    if (supplemental) expected = g_drp_chain;
+#elif defined(NFS_BND2_CHAIN)
+    BOOL supplemental = pc.length >= 16 && [g_nfs_keys containsObject:[pc substringToIndex:16]];
+    if (supplemental) expected = @NFS_BND2_CHAIN;
 #endif
     NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", folder, pc];
     NSData *jd = nvn_shader_data(folder, [NSString stringWithFormat:@"%@/%@.json", folder, pc]);
@@ -4274,8 +4292,8 @@ static NvShader *shader_load(NSString *pc, int stage) {
             o->fn_d = [lib newFunctionWithName:j[@"entry_d"] constantValues:[MTLFunctionConstantValues new] error:&e];
         if (j[@"entry_u"]) {
             id<MTLLibrary> integerLib = lib;
-#ifdef POKKEN_DRP_CHAIN
-            if (folder != g_msl_dir && [j[@"entry_u_side"] boolValue])
+#if defined(POKKEN_DRP_CHAIN) || defined(NFS_BND2_CHAIN)
+            if (supplemental && [j[@"entry_u_side"] boolValue])
                 integerLib = lib_from_file([folder stringByAppendingPathComponent:[pc stringByAppendingString:@"x.metallib"]], &e);
 #endif
             o->fn_u = [integerLib newFunctionWithName:j[@"entry_u"]];
@@ -4304,7 +4322,22 @@ static NvShader *shader_load(NSString *pc, int stage) {
             return nil;
         }
         int max_aid = -1;
-        for (int i = 0; i < o->rf.nb; i++) max_aid = MAX(max_aid, o->rf.b[i].aid);
+        for (int i = 0; i < o->rf.nb; i++) {
+            max_aid = MAX(max_aid, o->rf.b[i].aid);
+        }
+#ifdef NFS_BND2_CHAIN
+        // Only skip the registration lock when no texture can be resolved
+        // by this stage. Texture-bearing stages still preflight every draw.
+        o->skip_texture_prep = YES;
+        for (int i = 0; i < o->rf.nb; ++i) {
+            int kind = o->rf.b[i].kind;
+            if (kind == NVN_RB_TEXU || kind == NVN_RB_TEX || kind == NVN_RB_TBUF ||
+                kind == NVN_RB_IMG || kind == NVN_RB_IMGA) {
+                o->skip_texture_prep = NO;
+                break;
+            }
+        }
+#endif
         o->arg_len = o->ae.encodedLength;
         if (!o->ae || !o->arg_len || (g_legacy_direct_arguments &&
             (o->arg_len != 8 * ((NSUInteger)max_aid + 1) || (o->arg_len & 7))))
@@ -4313,8 +4346,8 @@ static NvShader *shader_load(NSString *pc, int stage) {
         else nvn_argument_private_access(&o->rf, argument);
 #pragma clang diagnostic pop
     }
-#ifdef POKKEN_DRP_CHAIN
-    if (stage == 0 && folder != g_msl_dir) {
+#if defined(POKKEN_DRP_CHAIN) || defined(NFS_BND2_CHAIN)
+    if (stage == 0 && supplemental) {
         // Use the signed sibling built from the same vertex source. Only the
         // non-point pipeline path substitutes it, never a point or TF draw.
         NSString *path = [folder stringByAppendingPathComponent:[pc stringByAppendingString:@"_np.metallib"]];
@@ -4326,8 +4359,8 @@ static NvShader *shader_load(NSString *pc, int stage) {
             o->nonpoint_fn = fn;
             o->nonpoint_lib = np;
             o->nonpoint_tried = 1;
-            MLOG("Pokken: loaded non-point vertex %s", o->key);
-        } else MLOG("[RED] Pokken non-point vertex mismatch: %s", o->key);
+            MLOG("Supplemental non-point vertex %s", o->key);
+        } else MLOG("[RED] Supplemental non-point vertex mismatch: %s", o->key);
     }
 #endif
     o->fn.label = pc;
@@ -6308,6 +6341,9 @@ static void sample_trace_args(NvShader *sh, int stage, const uint64_t *slots) {
 // before selecting this draw/dispatch's encoder, never from its argument loop.
 static void prepare_argument_textures(NvShader *sh, int stage) {
     if (!sh) return;
+#ifdef NFS_BND2_CHAIN
+    if (!sh->rf.nb || sh->skip_texture_prep) return;
+#endif
     pthread_mutex_lock(&g_rmu);
     for (int i = 0; i < sh->rf.nb; i++) {
         const nvn_rbind *b = &sh->rf.b[i]; int reg = b->reg, tid = 0;
@@ -6374,7 +6410,12 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
         return 1;
     }
     NSUInteger arg_len = sh->arg_len ? sh->arg_len : sh->ae.encodedLength;
-    uint64_t slots[NVN_REFL_MAXARG] = {0};
+    uint64_t slots[NVN_REFL_MAXARG];
+    // The direct layout was checked against max_aid at shader creation.
+    // Clear padding through the last active slot, not all 768 every draw.
+    if (g_legacy_direct_arguments && arg_len > sizeof slots)
+        MDIE("[RED] Shader %s argument block exceeds slot capacity", sh->key);
+    memset(slots, 0, g_legacy_direct_arguments ? arg_len : sizeof slots);
     nvn_legacy_storage_binding storage[NVN_LEGACY_STORAGE_SLOTS];
     if (!g_legacy_direct_arguments) memset(storage, 0, sizeof storage);
     #define USE(r, u) do { legacy_use_resource(en, (id<MTLResource>)(r), (u), nvn_stage == 5); if (__builtin_expect(g_res_check_on, 0)) res_check((r), sh->key, reg); } while (0)
@@ -6605,6 +6646,31 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
         } else if (b->kind == NVN_RB_SUPPORT) {   // support_buffer: scale 1.0, BGRA swap 0, viewport transform not disabled (viewport fields are not read)
             slots[aid] = support_gpu();
             USE(support_buf(), MTLResourceUsageRead);
+        } else if (b->kind == NVN_RB_CBSIZE) {
+            uint32_t d[16] = {0};
+            if ((unsigned)nvn_stage < 6) {
+                for (int r = 0; r < DMSH_CBSIZE_SLOTS; ++r) {
+                    const p_bind_buf *u = &S.ubo[nvn_stage][r];
+                    if (u->addr) d[r] = u->size < 65536 ? (uint32_t)((u->size + 255) & ~255ull) : 65536;
+                }
+            }
+            static struct { uint64_t sub; const void *arena; uint32_t d[16]; __unsafe_unretained id<MTLBuffer> buf; uint64_t gpu; } cb_cache[6];
+            id<MTLBuffer> db = nil; uint64_t cb_gpu = 0;
+            if ((unsigned)nvn_stage < 6 && cb_cache[nvn_stage].sub == g_sub_serial &&
+                cb_cache[nvn_stage].arena == (__bridge const void *)g_cur_arena && cb_cache[nvn_stage].buf &&
+                !memcmp(cb_cache[nvn_stage].d, d, sizeof d)) {
+                db = cb_cache[nvn_stage].buf; cb_gpu = cb_cache[nvn_stage].gpu;
+            } else {
+                size_t doff = arena_alloc(sizeof d, &db);
+                memcpy((uint8_t *)db.contents + doff, d, sizeof d);
+                cb_gpu = g_cur_arena->gpu + doff;
+                if ((unsigned)nvn_stage < 6) {
+                    cb_cache[nvn_stage].sub = g_sub_serial; cb_cache[nvn_stage].arena = (__bridge const void *)g_cur_arena;
+                    memcpy(cb_cache[nvn_stage].d, d, sizeof d);
+                    cb_cache[nvn_stage].buf = db; cb_cache[nvn_stage].gpu = cb_gpu;
+                }
+            }
+            slots[aid] = cb_gpu; USE(db, MTLResourceUsageRead);
         } else if (b->kind == NVN_RB_DRV0 || b->kind == NVN_RB_DRV2) {
             // NVN driver constant segments: those proven unread by static analysis at packaging time are supplied as 0; those read are filled on the spot from the current bindings - c0 = storage buffer table (base + 0x10 r: address 64 bits, size 32 bits),
             // c2 = texture handle table (0x168 + 8 r) and sampler handle table (0x568 + 8 r), the values being the NVN handles the game gave at bind time; positions read outside the tables are registered at packaging time and reported a failure at load time
@@ -6681,7 +6747,6 @@ static int encode_args_(id<MTLCommandEncoder> en, NvShader *sh, int nvn_stage, i
     id<MTLBuffer> ab; size_t off = arena_alloc(arg_len + (argument_alignment > 256 ? argument_alignment - 1 : 0), &ab);
     off += (argument_alignment - off % argument_alignment) % argument_alignment;
     if (g_legacy_direct_arguments) {
-        if (arg_len > sizeof slots) MDIE("[RED] Shader %s argument block exceeds slot capacity", sh->key);
         memcpy((uint8_t *)ab.contents + off, slots, arg_len);
     } else {
         char failure[256];
@@ -8776,7 +8841,42 @@ static int safe_indirect_prepare(const p_draw *dw, const p_draw_idx *di, safe_in
     return 1;
 }
 
+#ifdef NFS_BND2_CHAIN
+// Sample on the submission thread only. Discard incomplete draws rather
+// than attributing an early return to a later stage. No GPU synchronization.
+typedef struct { uint64_t time[7]; } nfs_draw_sample;
+static int nfs_draw_sample_begin(void) {
+    static int enabled = -1;
+    static unsigned count;
+    if (enabled < 0) {
+        const char *v = getenv("DM_NVN_DRAW_PROFILE");
+        enabled = v && !strcmp(v, "1");
+    }
+    return enabled && ++count % 31 == 0;
+}
+static void nfs_draw_sample_end(const nfs_draw_sample *s) {
+    static uint64_t sums[7], start;
+    static unsigned n;
+    uint64_t t = now_ns(), f = atomic_load(&g_cur_frame);
+    if (t - s->time[0] > 1000000) return; // compilations have separate timing
+    for (int i = 0; i < 7; ++i) sums[i] += (i == 6 ? t : s->time[i+1]) - s->time[i];
+    if (!n++) start = f;
+    if (f < start + 119) return;
+    MLOG("NFS draw CPU through %llu: samples=%u ns/draw begin=%llu textures=%llu pass=%llu state=%llu vertex=%llu args=%llu issue=%llu",
+        (unsigned long long)f, n, sums[0]/n, sums[1]/n, sums[2]/n, sums[3]/n, sums[4]/n, sums[5]/n, sums[6]/n);
+    n = 0;
+    memset(sums, 0, sizeof sums);
+}
+#define NFS_MARK(i) do { if (profile_draw) sample.time[i] = now_ns(); } while (0)
+#else
+#define NFS_MARK(i) ((void)0)
+#endif
 static void draw(const p_draw *dw, const p_draw_idx *di) {
+#ifdef NFS_BND2_CHAIN
+    const int profile_draw = nfs_draw_sample_begin();
+    nfs_draw_sample sample;
+    NFS_MARK(0);
+#endif
     if (g_tf_encoder && (!S.rast_discard || !dw || dw->ind || dw->mdi_cnt)) legacy_tf_end();
     if (!S.prog) { RED_ONCE(18, "绘制前没有绑定程序"); PD("Z %llu 绘制跳过：没有绑定程序", g_stat_pass + !g_enc); return; }
     safe_indirect_draw sid = {0};
@@ -8816,7 +8916,9 @@ static void draw(const p_draw *dw, const p_draw_idx *di) {
         pr && pr->sh[1] ? pr->sh[1]->key : "-", S.poly.cull, S.ds.dt, S.ds.dw, S.ds.df, S.ds.st,
         R.sc.x, R.sc.y, R.sc.w, R.sc.h);
     if (g_tf_encoder && (!pr || !legacy_tf_eligible(pr->sh[0], dw))) legacy_tf_end();
+    NFS_MARK(1);
     for (int stage = 0; stage < (S.rast_discard ? 1 : 5); stage++) prepare_argument_textures(pr->sh[stage], stage);
+    NFS_MARK(2);
     if (S.rast_discard) { tf_draw(pr, dw, di); return; }
     if (g_nubd && g_enc && ubd_conflict(pr, dw, di)) { g_ubd_conflicts++; rp_end(); }   // land the deferred inline updates before this draw (see ubd_conflict)
     if (g_ruler_truth == 0) {   // Ruler negative control (DM_NVN_RULER_NEG=<fragment key>): in the mode under test drop this shader's draws, and the ruler must report non-equivalence
@@ -9000,6 +9102,7 @@ frz_plain:;
         }
         return;
     }
+    NFS_MARK(3);
     enc_r_pso(en, ps); g_enc_pso = ps;
     static id<MTLDepthStencilState> cur_ds; static uint64_t cur_ds_pass;
     if (g_dss_dirty || cur_ds_pass != g_pass.serial) { cur_ds = dss_get(g_pass.hd, g_pass.hs); cur_ds_pass = g_pass.serial; g_dss_dirty = 0; }
@@ -9040,11 +9143,14 @@ frz_plain:;
     if (S.poly.offset_en & 4) enc_r_depth_bias(en, S.po.units, S.po.factor, S.po.clamp); else enc_r_depth_bias(en, 0, 0, 0);
     enc_r_depth_clip(en, !S.depth_clamp);   // NVN depth clamp enabled means Metal depth clipping is disabled.
     enc_r_blend_color(en, S.blend_color[0], S.blend_color[1], S.blend_color[2], S.blend_color[3]);
+    NFS_MARK(4);
     bind_vbufs(en);
     if (!min_fs) g_kd_force = kd_draw(pr, dw, di);
     g_sample_trace_dw = dw; g_sample_trace_di = di;
+    NFS_MARK(5);
     if (pr->sh[0]) encode_args(en, pr->sh[0], 0, 1);
     if (pr->sh[1] && !min_fs) encode_args(en, pr->sh[1], 1, 0);
+    NFS_MARK(6);
     if (pr->sh[0] && pr->sh[0]->slice_variant) [en setVertexBytes:&g_selected_slice length:sizeof g_selected_slice atIndex:30];
     if (pr->sh[1] && pr->sh[1]->slice_variant) [en setFragmentBytes:&g_selected_slice length:sizeof g_selected_slice atIndex:30];
     if (pr->sh[1] && pr->sh[1]->zero_image_variant) [en setFragmentBytes:g_zero_image_layout length:sizeof g_zero_image_layout atIndex:29];
@@ -9194,11 +9300,28 @@ frz_plain:;
         uint64_t index_bytes = (uint64_t)di->count * (di->itype == 1 ? 2 : 4);
         if (!mtl_gpu_addr(di->ibuf, index_bytes, &mb, &mo, &gpu)) { RED_ONCE(22, "索引缓冲不在内存池里"); return; }
         use_rec("buf", di->ibuf, index_bytes, 0, NULL);
+#ifdef NFS_BND2_CHAIN
+        // mtl_gpu_addr already resolved the guest range to this pool and
+        // offset. Keep that exact object rather than looking its address
+        // up again under the global weak-buffer registry lock.
+        id<MTLBuffer> index = (__bridge id<MTLBuffer>)mb;
+        NSUInteger capacity = index.length;
+        if (!index || mo > capacity || index_bytes > capacity - mo) MDIE("Invalid index buffer range");
+        [en drawIndexedPrimitives:mp indexCount:di->count
+               indexType:di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32
+               indexBuffer:index indexBufferOffset:mo instanceCount:di->instances ? di->instances : 1
+               baseVertex:di->base_vertex baseInstance:di->base_instance];
+#else
         if (di->count) enc_r_draw_indexed(en, mp, di->count, di->itype == 1 ? MTLIndexTypeUInt16 : MTLIndexTypeUInt32, gpu, ((__bridge id<MTLBuffer>)mb).length - mo,
                 di->instances ? di->instances : 1, di->base_vertex, di->base_instance);
+#endif
     }
     if (g_rt_range_pending) { PD("j rt_level_range pass=%llu vc=%u", g_stat_pass, (unsigned)(dw ? dw->count : di->count)); g_rt_range_pending=0; }
+#ifdef NFS_BND2_CHAIN
+    if (profile_draw) nfs_draw_sample_end(&sample);
+#endif
 }
+#undef NFS_MARK
 // Function identity is part of the cache key: a sampler-specialized companion
 // must never replace a pipeline for the shader's ordinary sampler bindings.
 typedef struct { const void *shader, *function; } compute_key;
@@ -10822,7 +10945,8 @@ void mtl_set_present_upscale(int on) {
 }
 static id<MTLTexture> legacy_present_upscale(id<MTLCommandBuffer> cb, id<MTLTexture> raw,
                                             MTLOrigin origin, MTLSize size, MTLViewport vp,
-                                            MTLPixelFormat output_format) {
+                                            id<MTLTexture> target) {
+    MTLPixelFormat output_format = target.pixelFormat;
     int enabled = mtl_get_present_upscale();
     NSUInteger w = (NSUInteger)vp.width, h = (NSUInteger)vp.height;
     if (!enabled || !size.width || !size.height || w < size.width || h < size.height ||
@@ -10863,17 +10987,47 @@ static id<MTLTexture> legacy_present_upscale(id<MTLCommandBuffer> cb, id<MTLText
             return nil;
         }
     }
-    id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
-    if (!blit) return nil;
-    [blit copyFromTexture:raw sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
-                toTexture:in destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
-    [blit endEncoding];
-    scaler.colorTexture = in; scaler.outputTexture = out;
+    id<MTLTexture> color = in;
+    // A tracked snapshot with the exact crop already meets the input
+    // contract. Untracked guest aliases still need a staging blit.
+    MTLTextureUsage required = scaler.colorTextureUsage | MTLTextureUsageShaderRead;
+    if (!origin.x && !origin.y && size.width == raw.width && size.height == raw.height &&
+        raw.textureType == MTLTextureType2D && raw.storageMode == MTLStorageModePrivate && !raw.framebufferOnly &&
+        raw.hazardTrackingMode == MTLHazardTrackingModeTracked && (raw.usage & required) == required)
+        color = raw;
+    if (color == in) {
+        id<MTLBlitCommandEncoder> blit = [cb blitCommandEncoder];
+        if (!blit) return nil;
+        [blit copyFromTexture:raw sourceSlice:0 sourceLevel:0 sourceOrigin:origin sourceSize:size
+                    toTexture:in destinationSlice:0 destinationLevel:0 destinationOrigin:MTLOriginMake(0, 0, 0)];
+        [blit endEncoding];
+    }
+    id<MTLTexture> output = out;
+    // Bypass the final full-screen sample when the drawable can receive
+    // the complete, upright spatial result directly. Preserve the normal
+    // conversion pass for crops with bars, flipped sources and other GPUs.
+    if (!vp.originX && !vp.originY && vp.width == target.width && vp.height == target.height &&
+        target.textureType == MTLTextureType2D && target.storageMode == MTLStorageModePrivate &&
+        target.pixelFormat == MTLPixelFormatBGRA8Unorm && !target.framebufferOnly &&
+        (target.usage == MTLTextureUsageUnknown ||
+         (target.usage & scaler.outputTextureUsage) == scaler.outputTextureUsage) &&
+        !atomic_load_explicit(&g_origin_ll, memory_order_relaxed)) {
+        output = target;
+    }
+    static unsigned reported;
+    unsigned path = 1u << ((color == raw) | ((output == target) << 1));
+    if (!(reported & path)) {
+        reported |= path;
+        MLOG("MetalFX: %s %lux%lu to %s %lux%lu", color == raw ? "direct input" : "staged input",
+             (unsigned long)size.width, (unsigned long)size.height, output == target ? "drawable" : "intermediate",
+             (unsigned long)w, (unsigned long)h);
+    }
+    scaler.colorTexture = color; scaler.outputTexture = output;
     scaler.inputContentWidth = size.width; scaler.inputContentHeight = size.height;
     [scaler encodeToCommandBuffer:cb];
     id<MTLFXSpatialScaler> submitted = scaler;
     [cb addCompletedHandler:classic_track_command(^(id<MTLCommandBuffer> c) { (void)c; (void)submitted; })];
-    return out;
+    return output;
 }
 
 static int present_encode_m4(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], int uv_i) {
@@ -10908,7 +11062,8 @@ static int present_encode_m4(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTL
     if (!classic_direct_midpoint(uv_i))
 #endif
         scaled = legacy_present_upscale(cb, raw, MTLOriginMake(cx, cy, 0),
-                                                   MTLSizeMake(cw, ch, 1), vp, dst.pixelFormat);
+                                                   MTLSizeMake(cw, ch, 1), vp, dst);
+    if (scaled && scaled == dst) return 1;
     if (scaled) { raw = scaled; cx = cy = 0; cw = scaled.width; ch = scaled.height; }
     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;
     MTLRenderPassDescriptor *rp = [MTLRenderPassDescriptor new];
@@ -10996,10 +11151,22 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
 #endif
     present_pipeline(layer.pixelFormat);   // Same as the original path: the first frame compiles the pipeline before taking the drawable
     if (g_grab_cb) grab_present(src, crop, layer.drawableSize);   // Game picture needed by the whole-window screenshot (peek without the lock first; the real take locks inside the function)
+    id<MTLTexture> real_frame = src;
 #if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
     if (!supplied) {
         double half = 0;
+#if defined(NFS_BND2_CHAIN) || defined(DM_ARCEUS_V262144_INPUTS)
+        uint64_t before = g_oot_fg_seq;
+#endif
+#ifdef NFS_BND2_CHAIN
+        // Same completed-frame offset as the NVN timing report. Never wait.
+        nfs_finished_gpu_ms = frame >= 8 ? mtl_gpu_ms(frame - 8) : -1;
+#endif
         if (oot_fg_present_halfway(layer, src, crop, period, &half)) period = half;
+#if defined(NFS_BND2_CHAIN) || defined(DM_ARCEUS_V262144_INPUTS)
+        id<MTLTexture> snapshot = classic_committed_snapshot(before);
+        if (snapshot) { real_frame = snapshot; crop = NULL; }
+#endif
     }
 #endif
     uint64_t dt0 = now_ns();
@@ -11024,7 +11191,7 @@ static int present_now(id<MTLTexture> src, uint64_t serial, double period, uint6
         pass.colorAttachments[0].storeAction = MTLStoreActionStore;
         pass.colorAttachments[0].clearColor = MTLClearColorMake(0, 0, 0, 1);
         [[cb renderCommandEncoderWithDescriptor:pass] endEncoding];
-    } else if (!present_encode_m4(cb, src, dr.texture, crop, alloc_i)) { return 0; }
+    } else if (!present_encode_m4(cb, real_frame, dr.texture, crop, alloc_i)) { return 0; }
 
     NvPresentProbe *probe = ticket % 120 == 0 ? [NvPresentProbe new] : nil;
     if (probe) { probe->lock = (os_unfair_lock)OS_UNFAIR_LOCK_INIT; probe->ticket=ticket;probe->frame=frame;probe->queued=queued_at; }
@@ -11382,6 +11549,8 @@ static void classic_drop_registered_resources(void) {
 
 #ifdef POKKEN_DRP_CHAIN
     g_drp_keys = nil; g_drp_folder = nil; g_drp_chain = nil;
+#elif defined(NFS_BND2_CHAIN)
+    g_nfs_keys = nil;
 #endif
     g_shmap = nil; g_msl_dir = nil; g_shcache = nil;
     if (nvn_shader_image) {
@@ -11446,6 +11615,10 @@ static void classic_drop_working_resources(void) {
 #if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
     oot_fg_release();
 #endif
+    // Submission and upload workers are drained. Drop owned byte copies
+    // and forget all per-session counters before returning to the shelf.
+    nvn_cpu_decode_clear();
+    memset(&g_cpu_decode_cache, 0, sizeof g_cpu_decode_cache);
     g_rx_pso1 = nil; g_rx_dss = nil;
     g_bloomq_samp = nil; g_bloomq_pso = nil; g_bloomq_view = nil;
     g_blit_pso = nil; g_blit_samp = nil; g_prefetched_drawable = nil;

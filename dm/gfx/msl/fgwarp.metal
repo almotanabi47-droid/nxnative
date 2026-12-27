@@ -46,9 +46,27 @@ static float fgw_sad(texture2d<float> cur, texture2d<float> prev, int2 q, int2 d
     return c;
 }
 
-static float fgw_sad_f(texture2d<float> cur, texture2d<float> prev, int2 q, float2 d, int r, int2 lim, float2 inv_sz) {
+static inline float fgw_match(thread const float *patch, texture2d<float> cur, texture2d<float> prev,
+                              int2 q, int2 d, int r, int2 lim) {
+    if (r != 1) return fgw_sad(cur, prev, q, d, r, lim);
+    float c = 0;
+    for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
+        c += fabs(patch[3*y + x + 4] - fgw_px(prev, q + d + int2(x, y), lim));
+    return c;
+}
+
+static float fgw_sad_f(thread const float *patch, texture2d<float> cur, texture2d<float> prev, int2 q, float2 d, int r, int2 lim, float2 inv_sz) {
     constexpr sampler s(filter::linear, address::clamp_to_edge, coord::normalized);
     float c = 0;
+    // Keep these bounds static so the nine luma values stay in registers
+    // across the half-texel candidates, including the large camera search.
+    if (r == 1) {
+        for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x) {
+            float2 puv = (float2(q + int2(x, y)) + d + 0.5f) * inv_sz;
+            c += fabs(patch[3*y + x + 4] - prev.sample(s, puv).r);
+        }
+        return c;
+    }
     for (int y = -r; y <= r; y++) for (int x = -r; x <= r; x++) {
         float2 puv = (float2(q + int2(x, y)) + d + 0.5f) * inv_sz;
         c += fabs(fgw_px(cur, q + int2(x, y), lim) - prev.sample(s, puv).r);
@@ -62,6 +80,13 @@ kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> pre
     if (g.x > uint(lim.x) || g.y > uint(lim.y)) return;
     int2 q = int2(g); int r = p.patch;
     float2 inv_sz = 1.0f / float2(sz);
+    // Reuse the current patch for all displacement candidates, including
+    // the subpixel fit. Keep the general radius path for other callers.
+    float patch[9];
+    if (r == 1) {
+        for (int y = -1; y <= 1; ++y) for (int x = -1; x <= 1; ++x)
+            patch[3*y + x + 4] = fgw_px(cur, q + int2(x, y), lim);
+    }
     if (!p.coarse) {
         // Coarsest level: half-texel bilinear search so sub-texel perpendicular motion on sloped edges
         // resolves directly instead of sliding multiple texels along the edge aperture.
@@ -69,24 +94,33 @@ kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> pre
         int R2 = p.R * 2;
         for (int y = -R2; y <= R2; y++) for (int x = -R2; x <= R2; x++) {
             float2 d = float2(x, y) * 0.5f;
-            float c = fgw_sad_f(cur, prev, q, d, r, lim, inv_sz) + p.zbias * length(d);
+            float c = fgw_sad_f(patch, cur, prev, q, d, r, lim, inv_sz) + p.zbias * length(d);
             if (c < bestc) { bestc = c; best = d; }
         }
         mv.write(float4(best, 0, 0), g);
         return;
     }
     float2 base = 0;
-    float bc = fgw_sad(cur, prev, q, int2(0), r, lim);
+    float bc = fgw_match(patch, cur, prev, q, int2(0), r, lim);
+    // With nonnegative penalties a zero-cost stationary block wins both
+    // searches; the subpixel fit already skips exact matches.
+    if (bc == 0.0f && p.zbias > 0.0f && p.lambda > 0.0f) {
+        mv.write(float4(0), g);
+        return;
+    }
     int2 cl = int2(coarse.get_width(), coarse.get_height()) - 1, cq = q / 2;
     for (int y = -1; y <= 1; y++) for (int x = -1; x <= 1; x++) {
         float2 v = coarse.read(uint2(clamp(cq + int2(x, y), int2(0), cl))).xy * 2.0f;
-        float c = fgw_sad(cur, prev, q, int2(round(v)), r, lim) + p.zbias * length(v);
+        // The zero vector was scored first. Repeated candidates cannot
+        // improve an earlier strict minimum.
+        if (all(v == base) || all(v == 0.0f)) continue;
+        float c = fgw_match(patch, cur, prev, q, int2(round(v)), r, lim) + p.zbias * length(v);
         if (c < bc) { bc = c; base = v; }
     }
     int2 b0 = int2(round(base)), best = b0; float bestc = 1e30f, best_sad = 0.0f;
     for (int y = -p.R; y <= p.R; y++) for (int x = -p.R; x <= p.R; x++) {
         int2 d = b0 + int2(x, y);
-        float sad = fgw_sad(cur, prev, q, d, r, lim);
+        float sad = fgw_match(patch, cur, prev, q, d, r, lim);
         float c = sad + p.lambda * length(float2(x, y)) + p.zbias * length(float2(d));
         if (c < bestc) { bestc = c; best = d; best_sad = sad; }
     }
@@ -95,8 +129,8 @@ kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> pre
     // introduce a spurious shift, amplified at low motion-grid resolutions.
     if (p.sub && best_sad > 0.0f) {
         float c0 = best_sad;
-        float cl_s = fgw_sad(cur, prev, q, best + int2(-1, 0), r, lim), cr_s = fgw_sad(cur, prev, q, best + int2(1, 0), r, lim);
-        float cu_s = fgw_sad(cur, prev, q, best + int2(0, -1), r, lim), cd_s = fgw_sad(cur, prev, q, best + int2(0, 1), r, lim);
+        float cl_s = fgw_match(patch, cur, prev, q, best + int2(-1, 0), r, lim), cr_s = fgw_match(patch, cur, prev, q, best + int2(1, 0), r, lim);
+        float cu_s = fgw_match(patch, cur, prev, q, best + int2(0, -1), r, lim), cd_s = fgw_match(patch, cur, prev, q, best + int2(0, 1), r, lim);
         float dx = cl_s - 2.0f * c0 + cr_s, dy = cu_s - 2.0f * c0 + cd_s;
         if (dx > 1e-4f) v.x += clamp(0.5f * (cl_s - cr_s) / dx, -0.5f, 0.5f);
         if (dy > 1e-4f) v.y += clamp(0.5f * (cu_s - cd_s) / dy, -0.5f, 0.5f);
@@ -317,7 +351,21 @@ kernel void fgw_interp(texture2d<float> a [[texture(0)]], texture2d<float> b [[t
     if (tile.w == 3.0f) {
         constexpr sampler linearEdge(filter::linear, address::clamp_to_edge, coord::normalized);
         float2 h = 0.5f * tile.xy;
+        // An isolated bad match on a coarse grid can carry a whole block
+        // of a tunnel lamp across its edge. Reject inconsistent vectors
+        // at tile boundaries, without smoothing across a fixed HUD.
+        if (ms.get_width() * 8 == dst.get_width()) {
+            float2 local = ms.sample(linearEdge, uv).xy;
+            float2 delta = (local - tile.xy) * dsz;
+            if (dot(delta, delta) > 16.0f) { dst.write(cb0, g); return; }
+        }
         if (all(h == 0) || any(abs(uv + h - 0.5f) > 0.5f) || any(abs(uv - h - 0.5f) > 0.5f)) {
+            dst.write(cb0, g);
+            return;
+        }
+        // A motion tile can straddle the HUD and the road. Pin exact
+        // three-frame matches before warping a moving neighbour over them.
+        if (all(cb0.rgb == a.read(g).rgb) && all(cb0.rgb == p2.read(g).rgb)) {
             dst.write(cb0, g);
             return;
         }

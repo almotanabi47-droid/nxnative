@@ -207,8 +207,14 @@ static void host_preload(int argc, char **argv) {
     // The retained cartridge registers its timing gates during module load.
     // Select the clock before the guest creates the NVN window and chooses
     // its first interval. Leave cartridges without an explicit target alone.
+#if defined(DM_ARCEUS_V262144_INPUTS)
+    // The signed 1.1.1 engine has four timing observations. The shelf can
+    // omit the optional target when it reapplies the global settings.
+    dm_arceus_timing_init();
+#else
     if (gate_obs_present(OBS_ARCEUS_TIMING) && getenv("DM_ARCEUS_FPS"))
         dm_arceus_timing_init();
+#endif
     dm_exl_fake_rtld();   // with a mod code plugin among the modules: the stand-in rtld its module walk expects below main (hle_exl.c)
     dm_cheats_init();   // the Atmosphère cheat files for this build (hle_cheats.c): picked by first 16 hex digits of main's build ID, which the loader knows now
     dm_sdk_major();   // logs the SDK version, which SDK-dependent behaviour follows (loader.c)

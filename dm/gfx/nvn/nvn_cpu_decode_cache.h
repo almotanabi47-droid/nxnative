@@ -2,7 +2,15 @@
 // dirty candidate: only CPU decoding is reused, so image writes and lost-upload
 // retries retain the ordinary upload behavior. Serialized by the upload owner.
 #pragma once
+#ifndef NVN_CPU_DECODE_HAS_LAYOUT
 #include "nvn_tex.h"
+#endif
+#if defined(__APPLE__)
+#include <TargetConditionals.h>
+#if TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST
+#include <os/proc.h>
+#endif
+#endif
 #include <stdint.h>
 #include <stdlib.h>
 #include <string.h>
@@ -43,7 +51,7 @@ static struct {
     nvn_cpu_decode_entry entries[CPU_CACHE_SLOTS];
     uint64_t bytes, clock, hits, misses, evictions, uncached, compare_ns, copy_ns;
     uint64_t polled_frame, reported_frame;
-    int initialized, on;
+    int initialized, on, pressure;
 } g_cpu_decode_cache;
 
 static uint64_t nvn_cpu_cache_ns(void) {
@@ -58,14 +66,32 @@ static void nvn_cpu_decode_drop(nvn_cpu_decode_entry *e) {
 static void nvn_cpu_decode_clear(void) {
     for (int i = 0; i < CPU_CACHE_SLOTS; i++) nvn_cpu_decode_drop(&g_cpu_decode_cache.entries[i]);
 }
+// This is only reached for a repeated CPU upload. Native BC and GPU
+// deswizzles never need a CPU copy. Leave headroom for the next render
+// targets and avoid repeatedly allocating and freeing under pressure.
+static inline size_t nvn_cpu_decode_headroom(void) {
+#ifdef NVN_CPU_CACHE_HEADROOM
+    return NVN_CPU_CACHE_HEADROOM();
+#elif defined(__APPLE__) && TARGET_OS_IPHONE && !TARGET_OS_MACCATALYST
+    if (__builtin_available(iOS 13, tvOS 13, *)) return os_proc_available_memory();
+#endif
+    return SIZE_MAX;
+}
 static int nvn_cpu_decode_on(uint64_t frame) {
     if (!g_cpu_decode_cache.initialized || g_cpu_decode_cache.polled_frame != frame) {
         g_cpu_decode_cache.initialized = 1; g_cpu_decode_cache.polled_frame = frame;
-        const char *e = getenv("DM_NVN_CPU_DECODE_CACHE"); int on = e && !strcmp(e, "1");
+        const char *e = getenv("DM_NVN_CPU_DECODE_CACHE");
+        int on = !e || !strcmp(e, "auto") ? 2 : !strcmp(e, "1");
+        if (on) {
+            const size_t available = nvn_cpu_decode_headroom();
+            size_t reserve = (g_cpu_decode_cache.pressure ? 8u : 4u) * NVN_CPU_CACHE_BUDGET;
+            g_cpu_decode_cache.pressure = available < reserve;
+            if (g_cpu_decode_cache.pressure) on = 0;
+        }
         if (on != g_cpu_decode_cache.on) {
             nvn_cpu_decode_clear(); g_cpu_decode_cache.on = on;
             NVN_CPU_CACHE_LOG("[CPU-DECODE-CACHE] %s frame=%llu budget=%u source_cap=%u decoded_cap=%u; exact bytes, every upload retained",
-                on ? "enabled" : "disabled", (unsigned long long)frame,
+                on == 2 ? "automatic" : on ? "enabled" : "disabled", (unsigned long long)frame,
                 NVN_CPU_CACHE_BUDGET, NVN_CPU_CACHE_SOURCE_MAX, NVN_CPU_CACHE_DECODED_MAX);
         }
     }
@@ -89,7 +115,11 @@ static nvn_cpu_decode_entry *nvn_cpu_decode_oldest(nvn_cpu_decode_entry *except)
 // make the cached baseline disagree with the bytes actually decoded.
 static nvn_cpu_decode_ticket nvn_cpu_decode_begin(uint64_t frame, const nvn_cpu_decode_key *key) {
     nvn_cpu_decode_ticket out = {0};
-    if (!nvn_cpu_decode_on(frame)) return out;
+    int policy = nvn_cpu_decode_on(frame);
+    if (!policy) return out;
+    // Automatic reuse is for expensive BC7 and BC6H CPU fallback only.
+    // Explicit 1 preserves the diagnostic for other decompressed formats.
+    if (policy == 2 && (key->desc.format < 0x4d || key->desc.format > 0x50)) return out;
     if (!key->serial || !key->mem || !key->source_bytes || !key->decoded_bytes
         || key->source_bytes > NVN_CPU_CACHE_SOURCE_MAX || key->decoded_bytes > NVN_CPU_CACHE_DECODED_MAX
         || key->source_bytes + key->decoded_bytes > NVN_CPU_CACHE_BUDGET) {

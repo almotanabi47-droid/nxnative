@@ -1503,7 +1503,7 @@ static int fmt_compressed(int f) { return (f >= 0x41 && f <= 0x50) || (f >= 0x79
 static int fmt_depth(int f) { return f >= 0x31 && f <= 0x36; }
 typedef struct { MTLPixelFormat a, b; } pfv_pair;
 // Metal's BC enum names are SDK-gated to iOS 16.4 even though the numeric
-// pixel-format ABI is stable. The 16.1 build never creates them: no_bc()
+// pixel-format ABI is stable. On a 16.1 runtime no_bc()
 // routes every BC upload through nvn_bcdec first.
 enum {
     DM_MTL_BC1 = 130, DM_MTL_BC1_SRGB = 131,
@@ -1627,6 +1627,7 @@ static uint64_t full_hash(const uint8_t *m, uint64_t n) { uint64_t h = 146959810
 #undef NVN_UPDIAG_LOG
 #define NVN_CPU_CACHE_LOG MLOG
 #include "nvn_cpu_decode_cache.h"
+#include "legacy/nvn_bc_upload.h"
 #undef NVN_CPU_CACHE_LOG
 // The GPU does not support BC compressed formats (A15 / A16 etc.). BC1-3 are
 // transcoded block-for-block to ASTC 4x4; the remaining BC formats are created
@@ -1634,11 +1635,7 @@ static uint64_t full_hash(const uint8_t *m, uint64_t n) { uint64_t h = 146959810
 static int no_bc(void) {
     static int v = -1;
     if (v < 0) { const char *e = getenv("DM_TEST_NO_BC");
-#if TARGET_OS_IPHONE && __IPHONE_OS_VERSION_MIN_REQUIRED < 160400
-        v = 1;
-#else
-        v = (e && *e && strcmp(e, "0")) || ![g_dev supportsBCTextureCompression];
-#endif
+        v = nvn_needs_bc_fallback(g_dev, e);
         if (v) MLOG("GPU BC compression is unavailable%s: transcode BC1-3 to ASTC 4x4 and decompress the remaining BC formats",
                     e && *e && strcmp(e, "0") ? " (forced by DM_TEST_NO_BC)" : ""); }
     return v;
@@ -2254,7 +2251,7 @@ static id<MTLTexture> pkg_upload_(const tex_t *t, uint64_t *stamp, id<MTLTexture
                     uint8_t *cb = malloc(pitch * rows * z);
                     if (!cb || nvn_deswizzle(&t->d, l, y, decode_source, cb, pitch)) { decoded_ok = 0; free(cb); RED_ONCE(9, "texture deswizzle failed for format %#x target %d", t->d.format, t->d.target); break; }
                     for (uint32_t zi = 0; zi < z; zi++)
-                        if (nvn_bc_decode(t->d.format, cb + zi * pitch * rows, pitch, w, h, decode_target + off + zi * up * h, up)) decoded_ok = 0;
+                        if (nvn_bc_upload_decode(t->d.format, cb + zi * pitch * rows, pitch, w, h, decode_target + off + zi * up * h, up)) decoded_ok = 0;
                     free(cb);
                 }
                 up_blit_add(stg, off, up, up * h, MTLSizeMake(w, h, z), mt, y, l);

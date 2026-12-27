@@ -177,14 +177,17 @@ sync-wait: $(B)/t_sync_wait
 # Standalone checks for the retained iOS Metal renderer. The last two
 # exercise real GPU commands, so keep this separate from headless runs.
 .PHONY: classic-regression
-classic-regression: $(B)/t_frame_stats $(B)/t_classic_present_pressure $(B)/t_verification_save $(B)/t_classic_border $(B)/t_classic_image_write $(B)/t_classic_photo $(B)/t_classic_bc_upload
+classic-regression: $(B)/t_frame_stats $(B)/t_classic_present_pressure $(B)/t_verification_save $(B)/t_classic_border $(B)/t_classic_image_write $(B)/t_classic_photo $(B)/t_classic_bc_upload $(B)/t_classic_decode_cache
 	$(B)/t_classic_bc_upload
+	$(B)/t_classic_decode_cache
 	$(B)/t_frame_stats
 	$(B)/t_classic_present_pressure
 	TMPDIR="$(abspath $(B))" $(B)/t_verification_save
 	$(B)/t_classic_border
 	MTL_DEBUG_LAYER=1 $(B)/t_classic_image_write
 	MTL_DEBUG_LAYER=1 $(B)/t_classic_photo
+$(B)/t_classic_decode_cache: ../../gfx/tests/t_cpu_decode_cache.c ../../gfx/nvn/nvn_cpu_decode_cache.h ../../gfx/nvn/legacy/nvn_cpu_decode_cache.h ../../gfx/nvn/legacy/nvn_tex.h ../../gfx/tex/nvn_bcdec.c ../../gfx/tex/nvn_bcdec.h | $(B)
+	$(CLANG) -O2 -DDM_TEST_CLASSIC_DECODE=1 $< ../../gfx/tex/nvn_bcdec.c -o $@
 $(B)/t_classic_bc_upload: t_classic_bc_upload.c ../../gfx/nvn/legacy/nvn_bc_upload.h ../../gfx/tex/nvn_bcdec.c ../../gfx/tex/nvn_bcdec.h | $(B)
 	$(CLANG) -fblocks -O2 $< ../../gfx/tex/nvn_bcdec.c -o $@
 $(B)/t_frame_stats: t_frame_stats.c ../../ios/Sources/DmFrameStats.h | $(B)
@@ -204,7 +207,7 @@ $(B)/t_arbitrate_lock: t_arbitrate_lock.c t_condvar_stub.c ../hle_thread.c ../th
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_THREAD_ENTER -DDM_TEST_REAL_THREAD -I.. $(GINC) -o $@ t_arbitrate_lock.c t_condvar_stub.c ../thread.c ../hle_profile.c
 run: $(B)/t_symbols
 run: $(B)/t_gates
-$(B)/t_gates: t_gates.c ../hle.c ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_gates: t_gates.c ../hle.c ../observation_arg.h ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-deprecated-declarations -I.. $(GINC) -o $@ t_gates.c
 .PHONY: gates
 gates: $(B)/t_gates
@@ -838,11 +841,14 @@ $(B)/t_profile_runtime: t_profile_runtime.c ../hle_profile.c ../hle_profile.h ..
 profile-runtime: $(B)/t_profile_runtime
 	TMPDIR="$(abspath $(B))" $(B)/t_profile_runtime
 
-$(B)/t_arceus_timing: t_arceus_timing.c ../hle_arceus_timing.inc ../hle.h ../dm.h $(GAME_H) | $(B)
+$(B)/t_arceus_timing: t_arceus_timing.c ../observation_arg.h ../hle_arceus_timing.inc ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -I.. $(GINC) -o $@ $<
 
+$(B)/t_arceus_gates: t_gates.c ../hle_legacy.inc ../observation_arg.h ../hle.h ../dm.h $(GAME_H) | $(B)
+	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -Wno-deprecated-declarations -DDM_TEST_ARCEUS_GATES -I.. $(GINC) -o $@ t_gates.c
 .PHONY: arceus-timing
-arceus-timing: $(B)/t_arceus_timing
+arceus-timing: $(B)/t_arceus_timing $(B)/t_arceus_gates
+	$(B)/t_arceus_gates
 	@for rate in 30 60 120 invalid; do DM_FRAMEGEN=0 $< $$rate || exit 1; done
 	DM_FRAMEGEN=opticalflow $< 120
 

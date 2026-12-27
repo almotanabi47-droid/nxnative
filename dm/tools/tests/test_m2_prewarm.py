@@ -24,6 +24,20 @@ class SeedTests(unittest.TestCase):
                         modules=modules, framework=f'DmGame{title}.framework')
         return manifest, [f'game\t{title}', f'inputs\t{inputs}']
 
+    def test_nfs_seed_requires_complete_extension(self):
+        msl = self.folder / 'msl'
+        msl.mkdir()
+        with patch.object(installer, 'verify_nfs_base', return_value=self.folder), \
+                patch.object(installer, 'seed_classic_profile') as seed:
+            self.assertEqual(installer.stage_nfs(None, '', {}, None, None), [])
+            for name in ('bnd2.json', 'bnd2.img'):
+                p = msl / name
+                p.touch()
+                with self.assertRaisesRegex(ValueError, 'stage mismatch'):
+                    installer.stage_nfs(None, '', {}, None, None)
+                p.unlink()
+            seed.assert_not_called()
+
     def test_captured_keys(self):
         for title, size in [('01001F5010DFA000', 318), ('01008F6008C5E000', 438), ('0100E67012924000', 374)]:
             manifest, stamp = self.profile(title)
@@ -79,3 +93,43 @@ class SeedTests(unittest.TestCase):
             self.assertRegex(row, r'^R\t[0-9a-f]{896}$')
             state = bytes.fromhex(row[2:])
             self.assertFalse(any(state[50:104] + state[432:440]))
+
+    def test_nfs_retained_103(self):
+        from types import SimpleNamespace
+        title = '010029B0118E8000'
+        manifest = dict(title_id=title, package_version='v196608', min_os='16.1',
+                        framework=f'DmGame{title}.framework', chain='b-a3a5cfdab59c',
+                        modules=['main', 'subsdk1', 'sdk'])
+        for field in manifest:
+            with self.subTest(field=field), self.assertRaisesRegex(ValueError, 'Unexpected Hot Pursuit'):
+                installer.verify_nfs_base(None, '', {**manifest, field: None}, self.folder)
+        with self.assertRaisesRegex(ValueError, 'base map mismatch'):
+            installer.verify_nfs_base(SimpleNamespace(read=lambda _: b'wrong'), '', manifest, self.folder)
+        self.path.write_bytes(b'placeholder')
+        with patch.object(installer, 'EMPTY_PROFILE', installer.sha(self.path)):
+            self.assertTrue(installer.seed_classic_profile(self.folder, title))
+            self.assertFalse(installer.seed_classic_profile(self.folder, title))
+        expected = self.path.read_bytes()
+        self.path.write_bytes(b'custom')
+        self.assertFalse(installer.seed_classic_profile(self.folder, title))
+        self.assertEqual(self.path.read_bytes(), b'custom')
+        with patch.object(installer, 'NFS_SEED_632', installer.sha(self.path)):
+            self.assertFalse(installer.seed_pokken_profile(self.folder))
+            self.assertTrue(installer.seed_classic_profile(self.folder, title))
+        self.assertEqual(self.path.read_bytes(), expected)
+        header, *rows = self.path.read_text().splitlines()
+        self.assertEqual(header, '# TonTon M2 16.1 classic ' + title.lower())
+        self.assertEqual(len(rows), len(set(rows)))
+        keys = {row.split('\t')[1] for row in rows if row.startswith('S\t')}
+        self.assertEqual(len(keys), 855)
+        self.assertEqual(len(rows) - len(keys), 1017)
+        for row in rows:
+            if row.startswith('S\t'):
+                self.assertRegex(row, r'^S\t[0-9a-f]{16}_b\t[01]$')
+                continue
+            self.assertRegex(row, r'^R\t[0-9a-f]{896}$')
+            state = bytes.fromhex(row[2:])
+            self.assertFalse(any(state[50:104] + state[432:440]))
+            self.assertIn(state[:18].decode(), keys)
+            if state[24]:
+                self.assertIn(state[24:42].decode(), keys)

@@ -8,15 +8,29 @@ static int g_arceus_target;
 static uint64_t g_arceus_measure_start, g_arceus_measure_game;
 static unsigned g_arceus_measure_frames;
 
+#ifdef DM_ARCEUS_V262144_INPUTS
+// Only advertise variable steps after all module and observation checks.
+int dm_arceus_elapsed_clock(void) { return g_arceus_time_base && g_arceus_target == 60; }
+#endif
+
 void dm_arceus_timing_init(void) {
     const char *value = getenv("DM_ARCEUS_FPS");
+#ifdef DM_ARCEUS_V262144_INPUTS
+    if (!value) value = "60";
+#endif
     int target = !value || !strcmp(value, "120") ? 120 : !strcmp(value, "60") ? 60 : !strcmp(value, "30") ? 30 : 0;
     if (target != 30 && target != 60 && target != 120) return;
     module_t *m = NULL;
     for (int i = 0; i < g_nmod; i++) if (!strcmp(g_mod[i].name, "main")) m = &g_mod[i];
     if (!m || !m->base || strcmp(m->build_id, "aee8f150dda1b5a838806e1a5ea6827a") ||
         m->text_end != 0x32a5690 || m->ro_off != 0x32a6000 || m->data_off != 0x401a000 ||
-        m->size < 0x401a000 || !gate_obs_present(OBS_ARCEUS_TIMING)) return;
+        m->size < 0x401a000 || !gate_obs_present(OBS_ARCEUS_TIMING)) {
+        LOG("Arceus timing unavailable: build %s, layout %llx/%llx/%llx, timing observations %d",
+            m ? m->build_id : "missing", (unsigned long long)(m ? m->text_end : 0),
+            (unsigned long long)(m ? m->ro_off : 0), (unsigned long long)(m ? m->data_off : 0),
+            gate_obs_present(OBS_ARCEUS_TIMING));
+        return;
+    }
     uint64_t initial;
     memcpy(&initial, m->base + 0x397e8d8, sizeof initial);
     if (initial != 33333334) { LOG("[RED] Arceus timing: unexpected original frame duration; disabled"); return; }

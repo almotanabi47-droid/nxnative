@@ -679,6 +679,8 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
         common.append('-DDM_RETAINED_CURRENT_HOST=1')
         if title == WITCHER_TITLE:
             common.append('-DDM_TONTON_COMPACT_REDENGINE=1')
+        elif title == '010029B0118E8000':
+            common.append('-DDM_NFS_NATIVE_PRESENT=1')
         stamp = 'e654725b39b5' if retained_arceus else RETAINED_PROFILES[title][4]
         if stamp:
             common.append(f'-DDM_RETAINED_INPUT_STAMP="{stamp}"')

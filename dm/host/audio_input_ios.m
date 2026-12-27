@@ -2,6 +2,7 @@
 #if TARGET_OS_IPHONE
 #include "hle.h"
 #include "ios_audio_session.h"
+#include "ios_record_permission.h"
 #import <AVFAudio/AVFAudio.h>
 #include <AudioToolbox/AudioToolbox.h>
 #include <dispatch/dispatch.h>
@@ -78,7 +79,7 @@ static void current_route_snapshot(char name[0x100], char uid[0x100], char port_
 }
 
 int dm_audio_input_platform_device_available(void) {
-    if (AVAudioApplication.sharedInstance.recordPermission != AVAudioApplicationRecordPermissionGranted) return 0;
+    if (dm_record_permission() != AVAudioSessionRecordPermissionGranted) return 0;
     return AVAudioSession.sharedInstance.isInputAvailable ? 1 : 0;
 }
 

@@ -21,6 +21,7 @@
 #include "front.h"
 #include "audio_input.h"
 #include "ios_audio_session.h"
+#include "ios_record_permission.h"
 #include "session_events.h"
 #include "DmFrameStats.h"
 #import "front_hdr_apple.h"
@@ -101,6 +102,10 @@ static void front_ios_audio_watch(void);
 static void front_ios_audio_mute_changed(void);
 static UILabel *front_ios_fps_label(void);
 
+#ifdef DM_NFS_NATIVE_PRESENT
+int mtl_get_present_upscale(void);
+#endif
+
 @interface DmGameView : UIView
 @property (nonatomic) CGFloat maxPixelWidth;   // 0: the screen's own pixels; a TV caps the drawable at 1920 across (tv_attach)
 @end
@@ -136,6 +141,17 @@ static UILabel *front_ios_fps_label(void);
     l.contentsScale = scale;
     screen_refresh();   // an iPad window moved to another display lays out again (the display scale trait above)
     CGSize px = CGSizeMake(self.bounds.size.width * l.contentsScale, self.bounds.size.height * l.contentsScale);
+#ifdef DM_NFS_NATIVE_PRESENT
+    // Avoid a full 2732x1536 spatial upscale of the handheld 720p
+    // picture. Keep the UI in points and let the compositor fit the layer.
+    // Docked mode still offers the full panel upscale on request.
+    const char *mode = getenv("DM_OPMODE");
+    BOOL docked = mode && !strcmp(mode, "1");
+    BOOL spatial = mtl_get_present_upscale();
+    if ((!docked || !spatial) && px.width >= 1920 && px.height >= 1080 &&
+        fabs(px.width / px.height - 16.0/9.0) < 0.005)
+        px = (docked || spatial) ? CGSizeMake(1920, 1080) : CGSizeMake(1280, 720);
+#endif
     if (!CGSizeEqualToSize(l.drawableSize, px)) { l.drawableSize = px; dm_fstep_settle(); }
 }
 @end
@@ -246,19 +262,19 @@ static void launcher_done(void) { [g_root startGame]; }
             LOG("front end: microphone disabled (NSMicrophoneUsageDescription missing from Info.plist)");
             setenv("DM_MIC", "0", 1);
         } else {
-            AVAudioApplicationRecordPermission perm = AVAudioApplication.sharedInstance.recordPermission;
-            if (perm == AVAudioApplicationRecordPermissionUndetermined) {
+            AVAudioSessionRecordPermission perm = dm_record_permission();
+            if (perm == AVAudioSessionRecordPermissionUndetermined) {
                 __weak DmRootVC *weakSelf = self;
-                [AVAudioApplication requestRecordPermissionWithCompletionHandler:^(BOOL granted) {
+                dm_request_record_permission(^(BOOL granted) {
                     dispatch_async(dispatch_get_main_queue(), ^{
                         LOG("front end: microphone permission %s", granted ? "allowed" : "denied");
                         if (!granted) setenv("DM_MIC", "0", 1);
                         [weakSelf finishStartGame];
                     });
-                }];
+                });
                 return;
             }
-            if (perm != AVAudioApplicationRecordPermissionGranted) {
+            if (perm != AVAudioSessionRecordPermissionGranted) {
                 LOG("front end: microphone permission denied; starting without microphone input");
                 setenv("DM_MIC", "0", 1);
             }
@@ -429,6 +445,16 @@ void mtl_set_framegen(int on);
 #else
 __attribute__((weak)) void mtl_set_framegen(int on) { (void)on; }
 #endif
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+// The retained shelf has no saved interpolation preference. A live choice
+// belongs to this game alone, even when multiple frameworks share a process.
+static NSString *classic_fg_preference(void) {
+    const char *title = getenv("DM_LIBRARY_GAME_ID");
+    if (!title || !*title) return nil;
+    return [NSString stringWithFormat:@"tonton.game.%@.classicFramegen",
+            [NSString stringWithUTF8String:title].lowercaseString];
+}
+#endif
 bool dm_setting_live(const char *env, const char *value) {
     if (!env || !g_root.game) return false;
     if (!strcmp(env, "DM_VIEWPORT_CUSTOM")) {
@@ -468,6 +494,9 @@ bool dm_setting_live(const char *env, const char *value) {
         if (value) {
             int on = !strcmp(value, "metalfx") || atoi(value) > 0;
             mtl_set_present_upscale(on);
+#ifdef DM_NFS_NATIVE_PRESENT
+            [g_root.game setNeedsLayout];
+#endif
         }
         return true;
     }
@@ -475,7 +504,14 @@ bool dm_setting_live(const char *env, const char *value) {
 #if defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
         int mtl_framegen_supported(void);
         if (!mtl_framegen_supported()) return false;
-        if (value) mtl_set_framegen(atoi(value) > 0 || !strcmp(value, "opticalflow"));
+        if (value) {
+            BOOL enabled = atoi(value) > 0 || !strcmp(value, "opticalflow");
+            mtl_set_framegen(enabled);
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+            NSString *key = classic_fg_preference();
+            if (key) [NSUserDefaults.standardUserDefaults setBool:enabled forKey:key];
+#endif
+        }
         return true;
 #elif defined(DM_RETAINED_CURRENT_HOST) && !defined(DM_OOT_LEGACY_RENDERER)
         // This classic renderer has a spatial scaler but no interpolation pass.
@@ -528,6 +564,16 @@ static void front_ios_power_watch(void) {
         (void)n; LOG("front end: Low Power Mode → %s (%.0f s after launch)", dm_low_power_now() ? "on" : "off", (now_ns() - g_t0_ns) / 1e9); screen_refresh(); });
     front_watch_notification(UIScreenModeDidChangeNotification, ^(NSNotification *n) { (void)n; screen_refresh(); });
     screen_refresh();
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+    // Only request setup here. The present thread owns pipeline preparation,
+    // focus transitions and history. Never persist a default on startup.
+    NSString *key = classic_fg_preference();
+    NSNumber *saved = key ? [NSUserDefaults.standardUserDefaults objectForKey:key] : nil;
+    const char *flow = getenv("DM_FRAMEGEN");
+    BOOL enabled = saved ? saved.boolValue : flow && (atoi(flow) > 0 || !strcmp(flow, "opticalflow"));
+    mtl_set_framegen(enabled);
+    LOG("front end: classic interpolation request %d (%s)", enabled, saved ? "game menu" : "launch");
+#endif
     LOG("front end: thermal state %d, brightness %.2f, Low Power Mode %s, screen %d Hz", dm_thermal_now(), g_brightness, dm_low_power_now() ? "on" : "off", front_screen_max_fps());
 }
 

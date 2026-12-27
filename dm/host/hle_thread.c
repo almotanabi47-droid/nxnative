@@ -115,6 +115,7 @@ typedef struct thr {
     int retirement_waiting;
     const char *retire_reason;
     unsigned retire_depth;
+    uintptr_t retire_bad_link_pc;
 
     uintptr_t retirement_root, retirement_stack_top;
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE) && TARGET_OS_IOS
@@ -665,6 +666,7 @@ static uintptr_t retire_frame_pc(uintptr_t saved) {
 #endif
 static int retire_walk_to_root(thr_t *t, uintptr_t fp, int poll_hook) {
     (void)poll_hook;
+    t->retire_bad_link_pc = 0;
     uintptr_t top = t->retirement_stack_top;
     t->retire_depth = 0;
     t->retire_reason = "no root";
@@ -722,12 +724,18 @@ static int retire_walk_to_root(thr_t *t, uintptr_t fp, int poll_hook) {
         }
         previous = pair[1];
 #endif
-        if (pair[0] <= fp || pair[0] > top - 16) return 0;
+        if (pair[0] <= fp || pair[0] > top - 16) {
+            // The live backtrace can stop before a reconstructed wait frame.
+            // Keep only the verified guest return PC from this checkpoint.
+            t->retire_bad_link_pc = pair[1];
+            return 0;
+        }
         fp = pair[0];
     }
     return 0;
 }
 static int retire_stack_root(thr_t *t) {
+    t->retire_bad_link_pc = 0;
     t->retire_reason = "entry";
     if (!t->entered) return !t->started; // a dormant worker has no guest frames
     uint64_t *r = atomic_load(&t->svc_regs);
@@ -815,7 +823,12 @@ static int retire_at_boundaries(unsigned budget_ms, int stop_owned_separately) {
     }
     g_retire_skip_owned = stop_owned_separately;
     atomic_store(&g_retire_phase, RETIRE_GATHER);
-    for (thr_t *t = g_all; t; t = t->all) if (!t->exited) { t->retire_reason = NULL; pthread_cond_signal(&t->cv); }
+    for (thr_t *t = g_all; t; t = t->all) if (!t->exited) {
+        t->retire_reason = NULL;
+        t->retire_depth = 0;
+        t->retire_bad_link_pc = 0;
+        pthread_cond_signal(&t->cv);
+    }
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE) && TARGET_OS_IOS
     // This notifier takes the applet mutex; the applet wait takes G only
     // after releasing that mutex. Preserve its existing lock order.
@@ -847,6 +860,10 @@ static int retire_at_boundaries(unsigned budget_ms, int stop_owned_separately) {
                         LOG("shelf: pending %#x, gate=%d native=%d reason=%s depth=%u",
                             t->handle, r != NULL, t->native_wait,
                             t->retire_reason ?: "no checkpoint", t->retire_depth);
+                        uintptr_t pc = t->retire_bad_link_pc;
+                        const module_t *m = pc ? module_of((const void *)pc) : NULL;
+                        if (m) LOG("shelf: invalid parent link at %s+%#llx", m->name,
+                                   (unsigned long long)(pc - (uintptr_t)m->base));
                     }
                     if (count == sizeof snapshots / sizeof *snapshots) continue;
 #else
