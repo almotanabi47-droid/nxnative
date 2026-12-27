@@ -16,7 +16,16 @@ class ResourceImport(unittest.TestCase):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory)
             harness = root / 'test.m'
-            harness.write_text('''#import "ResourceImport.h"
+            harness.write_text('''#include <unistd.h>
+#include <errno.h>
+#include <stdlib.h>
+static ssize_t test_write(int fd,const void *buf,size_t bytes,off_t offset) {
+    if(getenv("TT_TEST_SHADER_FULL")&&offset>0){errno=ENOSPC;return -1;}
+    return pwrite(fd,buf,bytes,offset);
+}
+#define pwrite test_write
+#import "ResourceImport.h"
+#undef pwrite
 int main(int argc,char **argv){@autoreleasepool{
     NSString *documents=[NSString stringWithUTF8String:argv[1]];
     NSMutableArray *r=[NSMutableArray new];
@@ -30,7 +39,7 @@ int main(int argc,char **argv){@autoreleasepool{
                             '-framework', 'Foundation', '-I', str(ROOT / 'LibraryApp/Sources'),
                             str(harness), '-o', str(root / 'test')], check=True)
 
-            def run(case, mutate=lambda *_: None):
+            def run(case, mutate=lambda *_: None, env=None):
                 documents = root / case
                 inbox = documents / 'TonTonIncoming/test'
                 inbox.mkdir(parents=True)
@@ -50,7 +59,7 @@ int main(int argc,char **argv){@autoreleasepool{
                 save.write_bytes(b'never change this save')
                 mutate(documents, inbox, manifest)
                 (inbox / 'ImportTask.json').write_text(json.dumps(manifest))
-                result = json.loads(subprocess.check_output([str(root / 'test'), str(documents)]))
+                result = json.loads(subprocess.check_output([str(root / 'test'), str(documents)], env=env))
                 self.assertEqual(save.read_bytes(), b'never change this save')
                 return documents, inbox, content, result
 
@@ -95,6 +104,71 @@ int main(int argc,char **argv){@autoreleasepool{
             docs, _, _, result = run('existing', existing)
             self.assertEqual(result[0]['status'], 'failed')
             self.assertEqual((docs / 'Games/sample/Resources/game.zip').read_bytes(), b'keep original resource')
+
+            shader_path = Path('Games/04003f40232de000/Resources/msl/b-5616dbb62ec3.img')
+
+            def shader(d, i, m):
+                m.update(resource_kind='shader_image', game_id='04003f40232de000',
+                         resource_name=shader_path.name)
+
+            docs, inbox, content, result = run('shader-image', shader)
+            self.assertEqual(result[0]['status'], 'imported')
+            self.assertEqual((docs / shader_path).read_bytes(), content)
+            self.assertFalse((docs / shader_path.parent.parent / shader_path.name).exists())
+            self.assertFalse((docs / 'Games/04003f40232de000/UserData').exists())
+            self.assertEqual(result[0]['incrementally_reclaimed_bytes'], len(content))
+            self.assertFalse(list(inbox.glob('*.part')))
+
+            def shader_interrupted(d, i, m):
+                shader(d, i, m)
+                first, second = [i / part['file'] for part in m['chunks']]
+                (i / ('.shader-prefix-' + m['sha256'])).write_bytes(first.read_bytes() + second.read_bytes()[:500])
+                first.unlink()  # First part was verified, synced and reclaimed before interruption.
+
+            docs, inbox, content, result = run('shader-image-interrupted', shader_interrupted)
+            self.assertEqual(result[0]['status'], 'imported')
+            self.assertEqual((docs / shader_path).read_bytes(), content)
+            self.assertFalse(list(inbox.glob('*.part')))
+
+            import os
+            docs, inbox, content, result = run('shader-full', shader, dict(os.environ, TT_TEST_SHADER_FULL='1'))
+            self.assertEqual(result[0]['code'], 'insufficient_storage')
+            self.assertEqual(result[0]['required_free_bytes'], (256 << 20) + (2 << 20))
+            self.assertEqual(len(list(inbox.glob('*.part'))), 1)
+            self.assertFalse((docs / shader_path).exists())
+            retried = json.loads(subprocess.check_output([str(root / 'test'), str(docs)]))
+            self.assertEqual(retried[0]['status'], 'imported')
+            self.assertEqual((docs / shader_path).read_bytes(), content)
+            self.assertFalse(list(inbox.glob('*.part')))
+
+            def shader_corrupt(d, i, m):
+                shader(d, i, m)
+                corrupt(d, i, m)
+
+            docs, inbox, _, result = run('shader-image-corrupt', shader_corrupt)
+            self.assertEqual(result[0]['status'], 'failed')
+            self.assertFalse((docs / shader_path).exists())
+            manifest = json.loads((inbox / 'ImportTask.json').read_text())
+            self.assertEqual((inbox / ('.shader-prefix-' + manifest['sha256'])).read_bytes(), b'owned first chunk')
+            self.assertTrue((inbox / manifest['chunks'][1]['file']).is_file())
+
+            def shader_link(d, i, m):
+                shader(d, i, m)
+                path = d / shader_path.parent
+                path.parent.mkdir(parents=True)
+                outside = d / 'outside'
+                outside.mkdir()
+                path.symlink_to(outside, target_is_directory=True)
+
+            docs, _, _, result = run('shader-image-link', shader_link)
+            self.assertEqual(result[0]['status'], 'failed')
+            self.assertFalse((docs / 'outside' / shader_path.name).exists())
+
+            def shader_invalid(d, i, m):
+                shader(d, i, m)
+                m['resource_name'] = 'romfs.img'
+
+            self.assertEqual(run('shader-image-invalid', shader_invalid)[3][0]['status'], 'failed')
 
             def empty_romfs(d, i, m):
                 m.update(resource_name='romfs.img', replace_empty_placeholder=True)

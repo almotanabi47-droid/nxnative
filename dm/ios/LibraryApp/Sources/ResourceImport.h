@@ -30,10 +30,24 @@ static BOOL TTImportCapacityReceipt(NSString *receiptPath) {
     id code=receipt[@"code"];
     return [code isEqual:@"insufficient_storage"]||(!code&&[receipt[@"reason"] isEqual:TTImportStorageReason]);
 }
+// A synced shader part replaces its transport file before the next write.
+static uint64_t TTImportLargestPart(NSArray *chunks) {
+    if(![chunks isKindOfClass:NSArray.class]||chunks.count>16384)return 0;
+    uint64_t peak=0;
+    for(id part in chunks){
+        if(![part isKindOfClass:NSDictionary.class]||![part[@"bytes"] isKindOfClass:NSNumber.class])return 0;
+        uint64_t len=[part[@"bytes"] unsignedLongLongValue];
+        if(!len||len>(1ull<<30))return 0;
+        peak=MAX(peak,len);
+    }
+    return peak;
+}
 static BOOL TTImportCapacityRestored(NSString *documents,id manifest) {
     if(![manifest isKindOfClass:NSDictionary.class]||![manifest[@"bytes"] isKindOfClass:NSNumber.class])return NO;
     uint64_t total=[manifest[@"bytes"] unsignedLongLongValue];
-    return total>0&&total<(2ull<<40)&&TTImportStorageFree(documents)>TTImportRequiredFree(total);
+    if(!total||total>=(2ull<<40))return NO;
+    uint64_t peak=[manifest[@"resource_kind"] isEqual:@"shader_image"]?TTImportLargestPart(manifest[@"chunks"]):total;
+    return peak>0&&peak<=total&&TTImportStorageFree(documents)>TTImportRequiredFree(peak);
 }
 static BOOL TTImportMatch(NSString *text, NSString *pattern) {
     return [text isKindOfClass:NSString.class] &&
@@ -66,13 +80,19 @@ static NSString *TTImportHashFile(NSString *path) {
     while((n=read(fd,buffer,sizeof(buffer)))>0)CC_SHA256_Update(&hash,buffer,(CC_LONG)n);
     close(fd);TTImportRequire(n==0,@"读取资源文件失败。");return TTImportDigest(&hash);
 }
+#import "ShaderPartAssembly.h"
 static NSDictionary *TTImportOne(NSString *documents,NSString *inbox,NSDictionary *manifest) {
     NSFileManager *fm=NSFileManager.defaultManager;
     TTImportRequire([manifest isKindOfClass:NSDictionary.class]&&[manifest[@"schema"] isEqual:@1],@"导入清单格式不支持。");
     NSString *title=manifest[@"game_id"],*name=manifest[@"resource_name"],*sha=manifest[@"sha256"];
     TTImportRequire(TTImportMatch(title,@"^[a-z0-9][a-z0-9_-]{0,63}$"),@"卡带标识无效。");
-    // An archive or a RomFS image is data. No nested output paths or code names.
+    // Keep user-provided paths flat. A shader task selects one fixed output directory.
     TTImportRequire(TTImportMatch(name,@"^[A-Za-z0-9_-][A-Za-z0-9_.-]{0,95}\\.(zip|img)$"),@"资源名称必须是 ZIP 或 RomFS 镜像。");
+    id kind=manifest[@"resource_kind"];
+    BOOL shader=[kind isEqual:@"shader_image"];
+    TTImportRequire(!kind||shader,@"不支持的资源类型。");
+    if(shader) TTImportRequire(!manifest[@"resource_directory"]&&TTImportMatch(title,@"^[0-9a-f]{16}$")&&
+        TTImportMatch(name,@"^b-[0-9a-f]{12}\\.img$"),@"着色器镜像名称无效。");
     TTImportRequire(TTImportMatch(sha,@"^[0-9a-f]{64}$"),@"资源校验值无效。");
     TTImportRequire([manifest[@"bytes"] isKindOfClass:NSNumber.class],@"缺少资源大小。");
     uint64_t total=[manifest[@"bytes"] unsignedLongLongValue];
@@ -93,7 +113,9 @@ static NSDictionary *TTImportOne(NSString *documents,NSString *inbox,NSDictionar
     NSString *games=[documents stringByAppendingPathComponent:@"Games"];TTImportDirectory(games);
     NSString *slot=[games stringByAppendingPathComponent:title];TTImportDirectory(slot);
     NSString *resources=[slot stringByAppendingPathComponent:@"Resources"];TTImportDirectory(resources);
-    NSString *destination=[resources stringByAppendingPathComponent:name];
+    NSString *outputFolder=resources;
+    if(shader){outputFolder=[resources stringByAppendingPathComponent:@"msl"];TTImportDirectory(outputFolder);}
+    NSString *destination=[outputFolder stringByAppendingPathComponent:name];
     NSDictionary *existing=[fm attributesOfItemAtPath:destination error:nil];
     // A failed device copy can leave an empty RomFS placeholder. Replacing it
     // requires an explicit data-only task; nonempty files and links stay intact.
@@ -102,9 +124,12 @@ static NSDictionary *TTImportOne(NSString *documents,NSString *inbox,NSDictionar
         [existing[NSFileType] isEqual:NSFileTypeRegular] &&
         [existing[NSFileSize] unsignedLongLongValue]==0;
     NSString *retainedEmpty=nil;
+    uint64_t reclaimed=0;
     if(existing && !replaceEmpty){
         TTImportRequire([[fm attributesOfItemAtPath:destination error:nil][NSFileSize] unsignedLongLongValue]==total&&
                         [TTImportHashFile(destination) isEqual:sha],@"已有资源与导入清单不同，已保留原文件。");
+    }else if(shader){
+        reclaimed=TTAssembleShaderParts(inbox,destination,chunks,total,sha);
     }else{
         if(TTImportStorageFree(documents)<=TTImportRequiredFree(total))TTImportOutOfSpace(total);
         NSString *temporary=[inbox stringByAppendingPathComponent:[@".assembling-" stringByAppendingString:NSUUID.UUID.UUIDString]];
@@ -162,9 +187,9 @@ static NSDictionary *TTImportOne(NSString *documents,NSString *inbox,NSDictionar
             if(!complete)[fm removeItemAtPath:temporary error:nil];
         }
     }
-    TTImportDirectory([slot stringByAppendingPathComponent:@"UserData"]);
     NSString *cardPath=[slot stringByAppendingPathComponent:@"GameCard.json"];
-    if(![fm attributesOfItemAtPath:cardPath error:nil]){
+    if(!shader) TTImportDirectory([slot stringByAppendingPathComponent:@"UserData"]);
+    if(!shader && ![fm attributesOfItemAtPath:cardPath error:nil]){
         NSMutableDictionary *card=[@{@"schema":@1,@"title_id":title,@"name":title,@"version":@"",@"size":@""} mutableCopy];
         if([manifest[@"card"] isKindOfClass:NSDictionary.class])for(NSString *key in @[@"name",@"version",@"size"])
             if([manifest[@"card"][key] isKindOfClass:NSString.class])card[key]=manifest[@"card"][key];
@@ -174,6 +199,7 @@ static NSDictionary *TTImportOne(NSString *documents,NSString *inbox,NSDictionar
     NSDictionary *attributes=[fm attributesOfItemAtPath:destination error:nil];
     return @{@"status":@"imported",@"resource":name,@"game_id":title,@"bytes":@(total),@"sha256":sha,
              @"retained_empty_placeholder":retainedEmpty.lastPathComponent?:@"",
+             @"incrementally_reclaimed_bytes":@(reclaimed),
              @"mtime":@([attributes[NSFileModificationDate] timeIntervalSince1970])};
 }
 // Delivery services may read a destination but be unable to create its task
