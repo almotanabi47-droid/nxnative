@@ -187,11 +187,14 @@ __attribute__((weak)) int dm_sdk_ounce(void) { return 0; }
 __attribute__((weak)) int dm_sdk_nvn2_item(unsigned item, int *out) { (void)item; (void)out; return 0; }
 __attribute__((weak)) int dm_glslc_gpu_code(int *major, int *minor) { *major = *minor = 0; return 0; }   // hle_glslc.c: the game's own GLSLC's GPU code version
 static void nvn_api(int api[2]) {
-#ifdef DM_MULTI_GAME
-    if (DM_GAME_NVN_API_MAJOR >= 0) { api[0] = DM_GAME_NVN_API_MAJOR; api[1] = DM_GAME_NVN_API_MINOR;
-        LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]); return; }
-#elif defined(DM_GAME_NVN_API_MAJOR)
-    api[0] = DM_GAME_NVN_API_MAJOR; api[1] = DM_GAME_NVN_API_MINOR; LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]); return;
+#ifdef DM_GAME_NVN_API_MAJOR
+    // Runtime profiles always define the accessor. Zero (or legacy -1)
+    // means to use the detected SDK, including NVN2 on Switch 2.
+    if (DM_GAME_NVN_API_MAJOR > 0) {
+        api[0] = DM_GAME_NVN_API_MAJOR; api[1] = DM_GAME_NVN_API_MINOR;
+        LOG("[nvn] device API %d.%d (game profile device_api)", api[0], api[1]);
+        return;
+    }
 #endif
     // The Switch 2's NVN2 is API 231, and its minor moves with the SDK: the game's sdk holds the answer of its own driver (dm_sdk_nvn2_item). Games require it and create their graphics system
     // only then: Donkey Kong Bananza (SDK 20.5.19) major == 231 and minor >= 30 (main+0x5c61a4), Splatoon Raiders (SDK 21.4.4) minor >= 39 (main+0x31b86b0)
