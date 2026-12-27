@@ -8,6 +8,7 @@ uint64_t now_ns(void) { return 1; }
 uint64_t guest_ns(void) { return now_ns(); }
 static int writes;
 void dm_guest_write_prepare(void *p, size_t n) { (void)p; (void)n; writes++; }
+int nvn_fps_high_now(void) { return 60; }
 static int checks, failed;
 #define CHECK(c) do { checks++; if (!(c)) { failed++; fprintf(stderr, "failed line %d: %s\n", __LINE__, #c); } } while (0)
 

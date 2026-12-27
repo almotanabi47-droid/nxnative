@@ -134,16 +134,18 @@ static void defaults(void) {
     copy_str(P.name, sizeof P.name, DM_GAME_NAME);
     copy_str(P.romfs_marker, sizeof P.romfs_marker, DM_GAME_ROMFS_MARKER);
     P.program_id = DM_GAME_PROGRAM_ID;
-    { const char *m[] = DM_GAME_MODULES; int n = DM_GAME_NMOD; if (n > DM_PROF_MAX_MOD) n = DM_PROF_MAX_MOD;
+    { const char *const *m = dm_game_cur()->modules; int n = DM_GAME_NMOD; if (n > DM_PROF_MAX_MOD) n = DM_PROF_MAX_MOD;
       for (int i = 0; i < n; i++) { copy_str(P.modbuf[i], sizeof P.modbuf[i], m[i]); P.modules[i] = P.modbuf[i]; } P.nmod = n; }
     P.mem_reserve = DM_GAME_MEM_RESERVE; P.mem_alias = DM_GAME_MEM_ALIAS; P.mem_stack = DM_GAME_MEM_STACK;
     P.app_pool = DM_GAME_APP_POOL; P.mem_used = DM_GAME_MEM_USED; P.sys_resource = DM_GAME_SYS_RESOURCE;
     P.mem_map_limit = DM_GAME_MEM_MAP_LIMIT;
-    { const struct { const char *build, *ver; } k[] = {DM_GAME_DISPLAY_VERSIONS};
-      int n = (int)(sizeof k / sizeof *k); if (n > DM_PROF_MAX_VER) n = DM_PROF_MAX_VER;
-      for (int i = 0; i < n; i++) {
-          if (!k[i].build || !k[i].ver) continue;   // the placeholder a partial header falls back to
-          copy_str(P.ver[P.nver].build, sizeof P.ver[0].build, k[i].build); copy_str(P.ver[P.nver].ver, sizeof P.ver[0].ver, k[i].ver); P.nver++;
+    { const dm_game_t *g = dm_game_cur();
+      for (int i = 0; i < g->ndisplay_versions && P.nver < DM_PROF_MAX_VER; i++) {
+          const dm_game_pair_t *pair = &g->display_versions[i];
+          if (!pair->key || !pair->val) continue;
+          copy_str(P.ver[P.nver].build, sizeof P.ver[0].build, pair->key);
+          copy_str(P.ver[P.nver].ver, sizeof P.ver[0].ver, pair->val);
+          P.nver++;
       } }
     P.present_display = DM_GAME_PRESENT_DISPLAY; P.core_preempt = DM_GAME_CORE_PREEMPT; P.alloc_big_align = DM_GAME_ALLOC_BIG_ALIGN;
     P.fps_target = DM_GAME_FPS_TARGET; P.fps_hold = DM_GAME_FPS_HOLD; P.present_snap = DM_GAME_PRESENT_SNAP; P.pso_mtl4 = DM_GAME_PSO_MTL4;
@@ -168,7 +170,7 @@ static void defaults(void) {
     P.tex_bc_cpu = DM_GAME_TEX_BC_CPU; P.ue_texture_pool = DM_GAME_UE_TEXTURE_POOL; P.enc_thread = DM_GAME_ENC_THREAD; P.draw_barriers_game = DM_GAME_DRAW_BARRIERS_GAME;
     copy_str(P.args, sizeof P.args, DM_GAME_ARGS);
     copy_str(P.genv, sizeof P.genv, DM_GAME_ENV);
-    copy_str(P.source, sizeof P.source, "compiled game_profile.h");
+    copy_str(P.source, sizeof P.source, "runtime game_profile.tsv");
 }
 
 // ---- one key/value: the same key names as game.tsv (so `game.py` can write the file), plus the header's own names ----
@@ -291,7 +293,7 @@ static void load(void) {
     if (path && *path) { copy_str(P.source, sizeof P.source, path); read_file(path); }
     read_env();   // DM_PROF_* overrides apply on top of the file or of the compiled profile
     if (P.nmod <= 0) {   // a profile file that names no modules: the compiled list, which is the one the executable embeds
-        const char *m[] = DM_GAME_MODULES; int n = DM_GAME_NMOD; if (n > DM_PROF_MAX_MOD) n = DM_PROF_MAX_MOD;
+        const char *const *m = dm_game_cur()->modules; int n = DM_GAME_NMOD; if (n > DM_PROF_MAX_MOD) n = DM_PROF_MAX_MOD;
         for (int i = 0; i < n; i++) { copy_str(P.modbuf[i], sizeof P.modbuf[i], m[i]); P.modules[i] = P.modbuf[i]; } P.nmod = n;
     }
     g_loaded = 1;

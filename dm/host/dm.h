@@ -8,7 +8,7 @@
 #include <string.h>
 #include <TargetConditionals.h>
 #include <unistd.h>
-#include "game_profile.h"   // constants of the current game profile (generated from dm/games/<id>/game.tsv, chosen by the Makefile's GAME)
+#include <game_profile.h>   // runtime game profile (loaded from game_profile.tsv; tests may override with -I<fixture>)
 #include "hle_profile.h"   // the runtime profile (DM_PROFILE): every constant above can also come from it; dm_profile() is the accessor
 #include "arm32.h"
 

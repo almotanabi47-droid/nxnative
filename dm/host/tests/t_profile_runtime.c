@@ -45,7 +45,7 @@ static int child_env(void) {   // DM_PROF_<KEY> wins over the file and over the 
 static int child_compiled(void) {   // no DM_PROFILE: exactly the header
     unsetenv("DM_PROFILE");
     const struct dm_profile *p = dm_profile();
-    static const char *m[] = DM_GAME_MODULES;
+    const char *const *m = dm_game_cur()->modules;
     CHECK(!strcmp(p->id, DM_GAME_ID) && !strcmp(p->name, DM_GAME_NAME) && p->program_id == DM_GAME_PROGRAM_ID);
     CHECK(p->nmod == DM_GAME_NMOD);
     for (int i = 0; i < p->nmod; i++) CHECK(!strcmp(p->modules[i], m[i]));
@@ -53,7 +53,7 @@ static int child_compiled(void) {   // no DM_PROFILE: exactly the header
     CHECK(p->stdalloc_cap == DM_GAME_STDALLOC_CAP);
     CHECK(p->shader_skip_off == DM_GAME_SHADER_KEY_SKIP_OFF && p->shader_skip_len == DM_GAME_SHADER_KEY_SKIP_LEN);
     CHECK(p->tex_bc_cpu == DM_GAME_TEX_BC_CPU && p->ue_texture_pool == DM_GAME_UE_TEXTURE_POOL && p->enc_thread == DM_GAME_ENC_THREAD && p->draw_barriers_game == DM_GAME_DRAW_BARRIERS_GAME);
-    CHECK(p->core_preempt == DM_GAME_CORE_PREEMPT && p->fps_target == DM_GAME_FPS_TARGET);
+    CHECK(p->core_preempt == DM_GAME_CORE_PREEMPT && p->fps_target == (DM_GAME_FPS_TARGET_MAC ?: DM_GAME_FPS_TARGET));
 #ifdef DM_GAME_NVN_API_MAJOR
     CHECK(p->nvn_api_major == DM_GAME_NVN_API_MAJOR && p->nvn_api_minor == DM_GAME_NVN_API_MINOR);
 #else

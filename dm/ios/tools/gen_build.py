@@ -7,8 +7,8 @@
 # Usage: gen_build.py <dm/host dir> <Gen dir>
 import os, shlex, subprocess, sys
 host, gen = os.path.abspath(sys.argv[1]), os.path.abspath(sys.argv[2])
-# Generate all host headers (game_profile.h, arm32_bridges_gen.h, and the host's shaders compiled for iOS under MSL_SDK=iphoneos) for real first (make -n below only prints;
-# GAME comes from the environment). The compile command is then the iOS one: its -I names the iOS shader header
+# Generate all host headers (arm32_bridges_gen.h and the host's shaders compiled for iOS under MSL_SDK=iphoneos) for real first (make -n below only prints).
+# The compile command is then the iOS one: its -I names the iOS shader header.
 renderer = os.environ.get('DM_IOS_RENDERER', 'legacy')
 if renderer not in ('legacy', 'metal4'):
     raise SystemExit('[RED] DM_IOS_RENDERER must be legacy or metal4')
