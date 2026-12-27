@@ -93,3 +93,27 @@ had a median of 51 game FPS and 102.5 displayed FPS. The following round
 without interpolation had a median of 60 game FPS. The rounds differ in
 action and duration. Returning to the library from the gear menu still
 failed at the result screen. A10X has not been retested with this fix.
+
+### M2 follow-up, 60.622
+
+With runtime profiles, an unset device API reads as 0.0. Let the retained
+renderer select 53.313 for SDK 4 in that case. Treating zero as an override
+caused a guest break before graphics initialization.
+
+The failed shelf return in the previous test involved timed DM_KEYS input.
+A finite replay can now retire after all its input threads have finished
+and been joined. On iPadOS 16.1 the gear menu returned from the result
+screen, the game reopened to the map and the gear returned again within
+the same app process. Both runs used isolated saves with cloud sync off.
+
+At thermal state 2, two Lucario CPU matches at Ferrum Stadium with MetalFX
+and interpolation enabled yielded 189 samples over four windows, including
+round transitions. Median game/display FPS was 60/120. In the rematch,
+94 of 102 samples were at least 59 game FPS and the low was 55. The first
+match dipped to 51 during effects. Real GPU work reached 18.7 ms even with
+no new pipelines. These are live matches with different actions, not a
+deterministic benchmark or a guarantee of 120 displayed frames per second.
+Under sustained load the renderer spends less on motion search, scales
+midpoints directly, and admits fewer midpoints until game cadence recovers.
+Real frames keep the selected spatial scaler. A startup diagnostic about
+an unbound stage 1 cb8 remains, also seen in 60.619.

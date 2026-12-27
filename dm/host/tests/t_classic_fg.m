@@ -81,8 +81,26 @@ int main(void) {
 #endif
         // One moving square and one stationary HUD element. Check six
         // midpoints so all three history slots are reused at least once.
-        for (int budgeted = 0; budgeted <= 1; ++budgeted) {
-          if (budgeted) {
+        int modes = 2;
+#ifndef DM_ZA_RETAINED_202_INPUTS
+        modes = 3;
+        classic_fg_cadence c = {0};
+        assert(classic_fg_admit(&c, 0, period));
+        for (int i = 0; i < 24; ++i) classic_fg_admit(&c, .021, period);
+        assert(c.quota == 1);
+        int emitted = 0;
+        for (int i = 0; i < 12; ++i) emitted += classic_fg_admit(&c, .021, period);
+        assert(emitted == 3);
+        for (int i = 0; i < 108; ++i) classic_fg_admit(&c, period, period);
+        assert(c.quota == 4);
+#endif
+        for (int budgeted = 0; budgeted < modes; ++budgeted) {
+          if (budgeted == 2) {
+            // Start a fresh offscreen sequence before the no-drawable watchdog expires.
+            atomic_store(&g_oot_fg_reset_req, 1);
+            for (int i = 0; i < 8; ++i) oot_fg_gpu_note(.008, W, H, 1./60, 1);
+            assert(atomic_load(&g_oot_fg_budgeted) == 2);
+          } else if (budgeted) {
             for (int i = 0; i < 8; ++i) oot_fg_gpu_note(i ? 0.004 : 0.050, W, H, period, 0);
             assert(!atomic_load(&g_oot_fg_budgeted));
 #ifdef DM_ZA_RETAINED_202_INPUTS
@@ -115,7 +133,11 @@ int main(void) {
             if (i) g_oot_fg_last_ts = CACurrentMediaTime() - period;
             oot_fg_present_halfway(layer, src, crop, period, &half);
             assert(g_oot_fg_seq == start_seq + i+1);
-            assert(g_oot_fgw_lw[0] == W/4);
+            assert(g_oot_fgw_lw[0] == W/(budgeted == 2 ? 8 : 4));
+#ifndef DM_ZA_RETAINED_202_INPUTS
+            assert(!classic_direct_midpoint(0) && !classic_direct_midpoint(2));
+            assert(classic_direct_midpoint(3) == (budgeted == 2));
+#endif
             assert(g_oot_fgw_msel.width == W/(budgeted ? 4 : 2));
             oot_fg_slot *slot = &g_oot_fg_ring[g_oot_fg_seq % OOT_FG_RING];
             assert(slot->w == W && slot->h == H);

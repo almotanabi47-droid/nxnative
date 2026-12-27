@@ -171,6 +171,23 @@ static int step_add(const key_step *st) {
     if (g_nsteps == g_cap_steps) { int cap = g_cap_steps ? g_cap_steps * 2 : 64; key_step *n = realloc(g_steps, (size_t)cap * sizeof *n); if (!n) return 0; g_steps = n; g_cap_steps = cap; }
     g_steps[g_nsteps++] = *st; return 1;
 }
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+// The library can release the image after a finite test replay. Keep its
+// workers joinable and refuse retirement while an input is outstanding.
+static pthread_t key_workers[DM_PLAYERS];
+static unsigned key_workers_started;
+static _Atomic unsigned key_workers_finished, key_workers_ready;
+int hid_keys_join_for_shelf(void) {
+    if (!atomic_load(&key_workers_ready)) return 0;
+    if (atomic_load(&key_workers_finished) != key_workers_started) return 0;
+    while (key_workers_started) {
+        if (pthread_join(key_workers[key_workers_started - 1], NULL)) return 0;
+        --key_workers_started;
+        atomic_fetch_sub(&key_workers_finished, 1);
+    }
+    return 1;
+}
+#endif
 static void *keys_player_main(void *arg) {
     // touching: the previous step handed its finger over to this one (player 1 only); released: the frame this player's previous step released in (a frame step presses in a later
     // frame, so the game reads the release between two presses even when the replay runs late and the next step is already due: two taps of A stay two presses, not one long one)
@@ -194,6 +211,9 @@ static void *keys_player_main(void *arg) {
         touching = !pl && next && s->tap;
         if (!next) { script_set_player(pl, 0, 0, 0, 0, 0); if (!pl && s->tap) dm_touch_script(NULL, 0); released = (int64_t)dm_guest_frame(); }
     }
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+    atomic_fetch_add(&key_workers_finished, 1);
+#endif
     return NULL;
 }
 static void *keys_main(void *arg) { (void)arg; return keys_player_main((void *)0); }
@@ -311,7 +331,7 @@ static char *keys_file(const char *path) {
 }
 static void ctl_start(void);
 static void rec_start(void);
-void hid_keys_init(void) {
+static void hid_keys_start(void) {
     const char *stick_motion = getenv("DM_STICK_MOTION");
     if (stick_motion && !strcmp(stick_motion, "1")) dm_stick_motion_set(1);
     ctl_start();
@@ -326,9 +346,23 @@ void hid_keys_init(void) {
     clock_gettime(CLOCK_MONOTONIC, &g_keys_t0);
     int started = 0;
     for (int p = 0; p < DM_PLAYERS; p++) if (g_keys_players >> p & 1) {
-        pthread_t th; if (!pthread_create(&th, NULL, keys_player_main, (void *)(intptr_t)p)) { pthread_detach(th); started++; }
+        pthread_t th; if (!pthread_create(&th, NULL, keys_player_main, (void *)(intptr_t)p)) {
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+            key_workers[key_workers_started++] = th;
+#else
+            pthread_detach(th);
+#endif
+            started++;
+        }
     }
     if (started) LOG("DM_KEYS: %d steps", g_nsteps);
+}
+
+void hid_keys_init(void) {
+    hid_keys_start();
+#ifdef DM_CLASSIC_SHELF_LIFECYCLE
+    atomic_store(&key_workers_ready, 1);
+#endif
 }
 
 // DM_CTL=<file> (for driving a game step by step from a shell on the Mac, or on an iPhone by pushing a longer copy over the file in Documents: it is opened again at

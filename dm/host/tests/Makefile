@@ -102,6 +102,8 @@ run: $(B)/t_launcher_contract $(B)/t_profile_runtime arceus-timing
 	$(B)/t_motion_pro_mac
 	$(B)/t_jc1
 	DM_PAD_SWAP_AB=0 DM_PAD_SWAP_XY=0 TMPDIR="$(abspath $(B))" $(B)/t_hid
+	$(B)/t_hid --shelf-timed
+	$(B)/t_hid --shelf-framed
 	DM_PAD_SWAP_AB=0 DM_PAD_SWAP_XY=0 $(B)/t_hid --pad-swap
 	DM_PAD_SWAP_AB=1 DM_PAD_SWAP_XY=0 $(B)/t_hid --pad-swap
 	DM_PAD_SWAP_AB=0 DM_PAD_SWAP_XY=1 $(B)/t_hid --pad-swap

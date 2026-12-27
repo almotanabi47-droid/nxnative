@@ -123,18 +123,22 @@ static void oot_fg_gpu_note(double sec, NSUInteger w, NSUInteger h, double perio
         width = w; height = h; last_mode = budgeted;
         total = slow = 0; n = 0;
     }
-    if (!budgeted && period > 0 && !atomic_load(&g_oot_fg_budgeted)) {
-        // A 30 Hz game still has to display the midpoint at 60 Hz.
-        // Waiting for 20 ms of work misses sustained 12-14 ms synthesis
-        // under GPU pressure. Keep the existing 10 ms limit at 60 Hz.
-        double limit = period * 0.6;
+    int next = 1;
+    double limit = period * 0.6;
 #if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
-        if (limit > 0.010) limit = 0.010;
+    // At 60 Hz, the midpoint and real draw share a 16.67 ms GPU budget.
+    // If cheaper picking alone still uses over a third of it, halve the
+    // motion grid in each dimension. Never reduce either output image.
+    if (period < 0.020) {
+        limit = period / 3;
+        if (budgeted == 1) next = 2;
+    } else if (limit > 0.010) limit = 0.010;
 #endif
+    if (budgeted < next && period > 0 && atomic_load(&g_oot_fg_budgeted) == budgeted) {
         slow += sec > limit;
         if (++total == 8) {
             if (slow >= 6) {
-                atomic_store(&g_oot_fg_budgeted, 1);
+                atomic_store(&g_oot_fg_budgeted, next);
                 MLOG("frame generation: reducing motion search after %u/8 slow GPU samples", slow);
             }
             total = slow = 0;
@@ -194,9 +198,8 @@ static int oot_fgw_prepare(MTLPixelFormat fmt, NSUInteger w, NSUInteger h) {
     memcpy(g_oot_fgw_key, key, sizeof key);
     g_oot_fgw_msel = nil;
     uint64_t t0 = now_ns();
-    // Preserve the motion grid even under load. Coarser luma loses
-    // repeated high-frequency textures such as fences during a pan.
-    NSUInteger lw = MAX((w + 3) / 4, 1), lh = MAX((h + 3) / 4, 1);
+    NSUInteger step = key[3] == 2 ? 8 : 4;
+    NSUInteger lw = (w + step - 1) / step, lh = (h + step - 1) / step;
     for (int i = 0; i < OOT_FG_RING; ++i) g_oot_fg_ring[i].seq = 0;
     for (int l = 0; l < OOT_FG_LEVELS; l++) {
         g_oot_fgw_lw[l] = lw;
@@ -261,6 +264,40 @@ static void oot_fg_release(void) {
     for (int j = 0; j < OOT_FG_LEVELS; j++) g_oot_fgw_mv[j] = nil;
     for (int j = 0; j < 8; j++) g_oot_fgw_ps[j] = nil;
     g_oot_fgw_mvt = g_oot_fgw_mvf = g_oot_fgw_conf = g_oot_fgw_mvp = g_oot_fgw_msel = nil;
+}
+#endif
+
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+static int classic_direct_midpoint(int slot) {
+    return slot >= 3 && g_oot_fgw_key[3] == 2;
+}
+
+// Use the incoming real-frame cadence, not the displayed count (which
+// includes generated pictures). Keep snapshots current on every frame so
+// a missed midpoint never bridges two nonconsecutive game frames.
+typedef struct { double elapsed; int count, quota, phase, stable; } classic_fg_cadence;
+static int classic_fg_admit(classic_fg_cadence *c, double dt, double period) {
+    if (dt <= 0 || dt >= 0.050 || !c->quota) {
+        *c = (classic_fg_cadence){.quota = 4};
+        return 1;
+    }
+    c->elapsed += dt;
+    if (++c->count == 12) {
+        double ratio = c->elapsed / (period * c->count);
+        if (ratio > 1.035) {
+            if (c->quota > 1) c->quota -= ratio > 1.12 && c->quota > 2 ? 2 : 1;
+            c->stable = 0;
+        } else if (ratio < 1.012 && ++c->stable >= 3) {
+            if (c->quota < 4) ++c->quota;
+            c->stable = 0;
+        } else if (ratio >= 1.012) c->stable = 0;
+        c->count = 0;
+        c->elapsed = 0;
+    }
+    c->phase += c->quota;
+    if (c->phase < 4) return 0;
+    c->phase -= 4;
+    return 1;
 }
 #endif
 
@@ -415,7 +452,8 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
 
     oot_fg_slot *cur = &g_oot_fg_ring[k];
     cur->seq = 0;   // A failed allocation or encoder must not become history.
-    if (!cur->tex || cur->fmt != raw.pixelFormat || cur->w != cw || cur->h != ch) {
+    if (!cur->tex || cur->fmt != raw.pixelFormat || cur->w != cw || cur->h != ch ||
+        cur->pyr[0].width != g_oot_fgw_lw[0] || cur->pyr[0].height != g_oot_fgw_lh[0]) {
         cur->tex = oot_fgw_tex(raw.pixelFormat, cw, ch);
         cur->gen = oot_fgw_tex(raw.pixelFormat, cw, ch);
         for (int l = 0; l < OOT_FG_LEVELS; l++) cur->pyr[l] = oot_fgw_tex(MTLPixelFormatR16Float, g_oot_fgw_lw[l], g_oot_fgw_lh[l]);
@@ -432,6 +470,12 @@ static int oot_fg_present_halfway(CAMetalLayer *layer, id<MTLTexture> src, const
                    prev->fmt == raw.pixelFormat && prev->w == cw && prev->h == ch &&
                    dt > 0.004 && dt < 0.120);
 
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+    static classic_fg_cadence cadence;
+    if (period < 0.020 && g_oot_fgw_key[3] == 2) {
+        if (!classic_fg_admit(&cadence, can_gen ? dt : 0, period)) can_gen = 0;
+    } else cadence = (classic_fg_cadence){0};
+#endif
     id<MTLCommandBuffer> fcb = [g_q commandBuffer];
     if (!fcb) return 0;
 

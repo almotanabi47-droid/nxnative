@@ -89,7 +89,7 @@ void dm_host_classic_set_shelf_owner(void) {
 #else
         "DM_NVN_OOT_REPLAY_CPU_PROFILE",
 #endif
-        "DM_KEYS", "DM_REC", "DM_HITCH_DUMP", "DM_FD_LOG",
+        "DM_REC", "DM_HITCH_DUMP", "DM_FD_LOG",
         "DM_PROBE_POLL", "DM_PROBE_WATCH", "DM_GUEST_SPAWN_TEST",
         "DM_MEMSTAT", "DM_THRCPU", "DM_TEST_KEYRACE",
     };
@@ -108,6 +108,11 @@ int dm_host_classic_can_return(void) {
 // 0 means the game recovered, -1 means committed but not yet safe to detach.
 int dm_host_classic_retire_guest(int budget_ms) {
     if (budget_ms <= 0 || !dm_host_classic_can_return()) return 0;
+    int hid_keys_join_for_shelf(void);
+    if (getenv("DM_KEYS") && !hid_keys_join_for_shelf()) {
+        LOG("shelf: input replay still in progress");
+        return 0;
+    }
     uint64_t t0 = now_ns();
     if (!dm_guest_classic_retire((unsigned)budget_ms / 2)) return 0;
     dm_audren_request_drain();

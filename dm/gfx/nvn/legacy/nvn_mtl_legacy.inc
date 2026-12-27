@@ -10440,6 +10440,9 @@ void mtl_res_counts(uint32_t tick, const char *why) {
 static struct { uint64_t frame; char path[1024]; } g_shotq[SHOTQ_MAX]; static int g_nshotq;
 static pthread_mutex_t g_shotq_mu = PTHREAD_MUTEX_INITIALIZER;
 static int present_encode(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4]);
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+static int classic_direct_midpoint(int slot);
+#endif
 static int present_encode_m4(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTLTexture> dst, const int crop[4], int uv_i);
 // Game picture needed by the whole-window screenshot (front end window_shot; no longer does drawViewHierarchy on a Metal layer with the display link attached): at the next present, the present thread draws the same frame
 // with the same encoding as the present (present_encode) into an offscreen texture of the same size as the swapchain, and after the GPU finishes hands out a CGImage in the completion callback (the callback does not block the present). Guarded by g_shotq_mu
@@ -10872,7 +10875,13 @@ static int present_encode_m4(id<MTLCommandBuffer> cb, id<MTLTexture> src, id<MTL
              vp.originX, vp.originY, vp.width, vp.height, (vp.width / cw) / (vp.height / ch));
     }
     id<MTLTexture> raw = present_raw_src(src);
-    id<MTLTexture> scaled = legacy_present_upscale(cb, raw, MTLOriginMake(cx, cy, 0),
+    // Under pressure use the normal bilinear presentation pass directly
+    // for synthetic slots. Real frames keep the user's MetalFX setting.
+    id<MTLTexture> scaled = nil;
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+    if (!classic_direct_midpoint(uv_i))
+#endif
+        scaled = legacy_present_upscale(cb, raw, MTLOriginMake(cx, cy, 0),
                                                    MTLSizeMake(cw, ch, 1), vp, dst.pixelFormat);
     if (scaled) { raw = scaled; cx = cy = 0; cw = scaled.width; ch = scaled.height; }
     int full = vp.originX == 0 && vp.originY == 0 && vp.width == dw && vp.height == dh;

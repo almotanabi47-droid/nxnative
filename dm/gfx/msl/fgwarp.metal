@@ -91,7 +91,9 @@ kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> pre
         if (c < bestc) { bestc = c; best = d; best_sad = sad; }
     }
     float2 v = float2(best);
-    if (p.sub) {
+    // An exact match is already optimal. Fitting asymmetric neighbours would
+    // introduce a spurious shift, amplified at low motion-grid resolutions.
+    if (p.sub && best_sad > 0.0f) {
         float c0 = best_sad;
         float cl_s = fgw_sad(cur, prev, q, best + int2(-1, 0), r, lim), cr_s = fgw_sad(cur, prev, q, best + int2(1, 0), r, lim);
         float cu_s = fgw_sad(cur, prev, q, best + int2(0, -1), r, lim), cd_s = fgw_sad(cur, prev, q, best + int2(0, 1), r, lim);
@@ -271,6 +273,7 @@ kernel void fgw_pick(texture2d<float> a [[texture(0)]], texture2d<float> b [[tex
         float best = 1e9f;
         float2 choice = 0;
         for (int i = 0; i < 8; ++i) {
+            if (best == 0.0f) break;
             float2 v = i == 0 ? float2(0) : i == 1 ? local : i == 2 ? camera :
                        mv.sample(sn, center + offsets[i-3] / msz).xy / msz;
             if (i && all(v == choice)) continue;

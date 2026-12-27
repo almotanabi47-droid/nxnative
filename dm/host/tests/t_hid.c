@@ -10,6 +10,7 @@ static int hid_mutex_lock(pthread_mutex_t *m);
 #define clock_gettime hid_clock_gettime
 #define usleep hid_usleep
 #define pthread_mutex_lock hid_mutex_lock
+#define DM_CLASSIC_SHELF_LIFECYCLE 1
 #include "../hle_hid.c"
 #undef clock_gettime
 #undef usleep
@@ -2803,7 +2804,31 @@ static void t_joycon_hold(void) {
     h_hid_JoyDual(&no1); dm_joy_attach(0, 0); buttons_of(no1, STYLE_FULLKEY); dm_pad_players(1);
 }
 
+static _Atomic int shelf_release;
+static void shelf_hold(void) { while (!atomic_load(&shelf_release)) sched_yield(); }
+
+static int t_shelf_replay(int framed) {
+    CHECK(!hid_keys_join_for_shelf(), "retirement waits for input initialization");
+    unsetenv("DM_CTL"); unsetenv("DM_REC");
+    setenv("DM_KEYS", framed ? "f5:A~f2" : "0:A~0.5,p2:0:B~0.5", 1);
+    script_hold = shelf_hold;
+    hid_keys_init();
+    if (framed) {
+        CHECK(!key_workers_started && atomic_load(&g_sync_on), "frame replay has no worker");
+    } else {
+        CHECK(key_workers_started == 2, "one timed worker per player");
+        CHECK(!hid_keys_join_for_shelf(), "refuse to retire during a hold");
+        atomic_store(&shelf_release, 1);
+        for (int i = 0; i < 2000 && atomic_load(&key_workers_finished) < 2; i++) usleep(1000);
+    }
+    CHECK(hid_keys_join_for_shelf() && !key_workers_started, "release finished replay workers");
+    CHECK(hid_keys_join_for_shelf(), "retirement retry never joins twice");
+    return fails != 0;
+}
+
 int main(int argc, char **argv) {
+    if (argc == 2 && !strcmp(argv[1], "--shelf-timed")) return t_shelf_replay(0);
+    if (argc == 2 && !strcmp(argv[1], "--shelf-framed")) return t_shelf_replay(1);
     if (argc == 2 && !strcmp(argv[1], "--pad-map")) return t_pad_mapping();
     if (argc == 2 && !strcmp(argv[1], "--pad-swap")) return t_pad_swap();
     CHECK(setenv("DM_RUMBLE_LOG", "1", 1) == 0, "enable rumble diagnostics");
