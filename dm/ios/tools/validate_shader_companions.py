@@ -93,6 +93,12 @@ def validate_manifest(root, chain, spec, cache, audited_native):
     records = manifest.get("shaders")
     if not isinstance(records, dict) or not records:
         raise CompanionError(f"{directory} manifest has no shader records")
+    if directory == "border-mask-v1":
+        prior = read_json(root / "sampler-limit-v1/manifest.json", "sampler-limit manifest")
+        if (prior.get("chain") != chain or prior.get("schema") != 1 or prior.get("limit") != 16
+                or prior.get("kind") != "sampler-limit-v1" or not isinstance(prior.get("shaders"), dict)
+                or manifest.get("kind") != directory):
+            raise CompanionError("border-mask and sampler-limit manifests do not match")
 
     original_directory = spec.get("original_directory")
     if original_directory is not None:
@@ -112,6 +118,40 @@ def validate_manifest(root, chain, spec, cache, audited_native):
         if source != key + ".metal":
             raise CompanionError(f"{directory} source name does not match record {key}: {source}")
         verify_hash(record, "source_sha256", where / source, cache, f"{directory} record {key}")
+        if directory == "border-mask-v1":
+            old = prior["shaders"].get(key)
+            converted = record.get("converted")
+            count = record.get("original_sampler_count")
+            removed = record.get("removed", [])
+            if not isinstance(removed, list) or ("removed" in record and not removed) or any(
+                    not isinstance(b, dict) or b.get("msl_type") != "sampler"
+                    or not str(b.get("kind", "")).startswith("samp")
+                    or type(b.get("arg_id")) is not int or b["arg_id"] < 0
+                    or not isinstance(b.get("msl_name"), str)
+                    or not re.fullmatch(r"[A-Za-z_]\w*", b["msl_name"]) for b in removed):
+                raise CompanionError(f"invalid border-mask sampler removal for {key}")
+            proof = "transparent-zero-r16-mask-pruned-v1" if removed else "transparent-zero-r16-mask-v1"
+            if (not isinstance(old, dict) or old.get("supported") is not False
+                    or record.get("supported") is not True or record.get("proof") != proof
+                    or record.get("lowered_reflection") != key + ".json"
+                    or type(count) is not int or count <= 16 or not isinstance(converted, list) or not converted
+                    or len({b["arg_id"] for b in removed}) != len(removed)
+                    or len({b["msl_name"] for b in removed}) != len(removed)
+                    or len(converted) + len(removed) != count - 16 or record.get("remaining_sampler_count") != 16
+                    or any(not HASH.fullmatch(str(record.get(f))) or old.get(f) != record[f]
+                           for f in ("base_library_sha256", "reflection_sha256", "original_source_sha256"))):
+                raise CompanionError(f"invalid border-mask proof for {key}")
+            verify_hash(record, "lowered_reflection_sha256", where / (key + ".json"), cache, f"{directory} record {key}")
+            if removed:
+                original = json.loads((root / (key + ".json")).read_bytes())["bindings"]
+                after = json.loads((where / (key + ".json")).read_bytes())["bindings"]
+                text = (where / source).read_text()
+                excluded = {b["arg_id"] for b in removed}
+                if ([b for b in original if b["arg_id"] in excluded] != removed
+                        or [b["arg_id"] for b in original if b["arg_id"] not in excluded]
+                        != [b["arg_id"] for b in after]
+                        or any(re.search(rf"\b{re.escape(b['msl_name'])}\b", text) for b in removed)):
+                    raise CompanionError(f"unverified border-mask sampler removal for {key}")
         library_hash = "base_library_sha256" if "base_library_sha256" in record else "library_sha256"
         verify_hash(record, library_hash, root / (key + ".metallib"), cache, f"{directory} record {key}")
         if "reflection_sha256" in record:
@@ -188,6 +228,9 @@ def validate(profile, libraries, chain, audit=None):
             audited_native = {(item["kind"], item["shader"]) for item in checked.get("native_companions_not_required", [])
                               if item["kind"] in ("layered-v1", "sampler-limit-v1")}
     cache = {}
+    if audit is not None and checked.get("target") == "a10x" and checked.get("border_mask_shaders"):
+        validate_manifest(libraries, chain, dict(directory="border-mask-v1", kind="border-mask-v1",
+                                                 required_records=checked["border_mask_shaders"]), cache, set())
     shaders = sum(validate_manifest(libraries, chain, item, cache, audited_native) for item in manifests)
     standalone = sum(validate_record_directory(libraries, chain, item, cache, audited_atomics) for item in records)
     return len(manifests), shaders, standalone

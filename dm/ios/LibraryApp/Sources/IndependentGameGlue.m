@@ -28,6 +28,9 @@ static BOOL prepared;
 static void *(*game_catalog)(void *returnBlock);
 
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE)
+#if defined(DM_RETAINED_CURRENT_HOST) && defined(DM_INDEPENDENT_GAME_TITLE)
+#include "VerificationSave.h"
+#endif
 #include "IndependentGameReturn.h"
 #endif
 
@@ -88,6 +91,13 @@ DM_EXPORT const char *dm_glue_start_game(const char *const *argv, int argc, cons
         game_argv[0] = game_argv[1] = NULL;
         return "Cannot initialize the game's signed module image.";
     }
+#if defined(DM_CLASSIC_SHELF_LIFECYCLE) && defined(DM_RETAINED_CURRENT_HOST) && defined(DM_INDEPENDENT_GAME_TITLE)
+    if (!verificationSaveBegin(title)) {
+        free(game_argv[0]); free(game_argv[1]);
+        game_argv[0] = game_argv[1] = NULL;
+        return "Could not isolate the verification save. Game not started.";
+    }
+#endif
     front_hud_env();
 #if defined(DM_CLASSIC_SHELF_LIFECYCLE)
     void dm_host_classic_set_shelf_owner(void);

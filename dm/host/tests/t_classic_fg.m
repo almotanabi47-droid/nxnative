@@ -25,6 +25,10 @@ static int classic_compile_async(dispatch_queue_t q, dispatch_block_t work) {
     return 1;
 }
 static int timing, maximum = 60;
+static int focus = 1;
+static uint64_t since;
+int dm_focus_now(void) { return focus; }
+uint64_t dm_focus_in_since(void) { return since; }
 int front_screen_max_fps(void) { return maximum; }
 int dm_za_framegen_ready(void) { return 1; }
 int dm_za_framegen_timing(int on) { timing = on; return 1; }
@@ -33,7 +37,11 @@ int dm_za_framegen_timing(int on) { timing = on; return 1; }
 @implementation NoDrawable
 - (id<CAMetalDrawable>)nextDrawable { return nil; }
 @end
+static double test_time;
+static double fg_time(void) { return test_time ? test_time : CACurrentMediaTime(); }
+#define CACurrentMediaTime fg_time
 #include "oot16/nvn_fg_legacy.inc"
+#undef CACurrentMediaTime
 
 enum { W = 1280, H = 720, SW = 1920, SH = 1080 };
 static uint32_t pixels[SH][SW];
@@ -73,14 +81,42 @@ int main(void) {
 #endif
         // One moving square and one stationary HUD element. Check six
         // midpoints so all three history slots are reused at least once.
-        for (int i = 0; i < 7; i++) @autoreleasepool {
+        for (int budgeted = 0; budgeted <= 1; ++budgeted) {
+          if (budgeted) {
+            for (int i = 0; i < 8; ++i) oot_fg_gpu_note(i ? 0.004 : 0.050, W, H, period, 0);
+            assert(!atomic_load(&g_oot_fg_budgeted));
+#ifdef DM_ZA_RETAINED_202_INPUTS
+            for (int i = 0; i < 8; ++i) oot_fg_gpu_note(0.050, W, H, period, 0);
+#else
+            // Cold village vs. hot village at 30 Hz. A few spikes alone
+            // must not trigger a permanent switch to the cheaper pick pass.
+            for (int i = 0; i < 8; ++i) oot_fg_gpu_note(i < 5 ? .0138 : .006, W, H, 1./30, 0);
+            assert(!atomic_load(&g_oot_fg_budgeted));
+            for (int i = 0; i < 8; ++i) oot_fg_gpu_note(i < 6 ? .0138 : .006, W, H, 1./30, 0);
+#endif
+            assert(atomic_load(&g_oot_fg_budgeted));
+          }
+          uint64_t start_seq = g_oot_fg_seq;
+          for (int i = 0; i < 12; i++) @autoreleasepool {
             int x0 = 200 + i*16;
             for (int y = 288; y < 352; y++) for (int x = 0; x < W; x++)
                 pixels[y][x] = ((x >= x0 && x < x0+64) || (x >= 920 && x < 984)) ? 0xffffffff : 0xff000000;
+            if (i >= 7) {
+                // Pan by eight pixels per frame. Periodic detail reveals
+                // aliasing that a single high-contrast rectangle misses.
+                for (int y = 0; y < H; ++y) for (int x = 0; x < W; ++x) {
+                    int u = x + 8*i;
+                    int value = ((u/16+y/16)%2)*117 + (u*3+y*5)%121;
+                    if (y < 40 && x >= 20 && x < 380) value = x%7 == 0 ? 240 : 25;
+                    pixels[y][x] = 0xff000000 | (value*0x010101);
+                }
+            }
             [src replaceRegion:MTLRegionMake2D(0, 0, SW, SH) mipmapLevel:0 withBytes:pixels bytesPerRow:SW*4];
             if (i) g_oot_fg_last_ts = CACurrentMediaTime() - period;
             oot_fg_present_halfway(layer, src, crop, period, &half);
-            assert(g_oot_fg_seq == i+1);
+            assert(g_oot_fg_seq == start_seq + i+1);
+            assert(g_oot_fgw_lw[0] == W/4);
+            assert(g_oot_fgw_msel.width == W/(budgeted ? 4 : 2));
             oot_fg_slot *slot = &g_oot_fg_ring[g_oot_fg_seq % OOT_FG_RING];
             assert(slot->w == W && slot->h == H);
             id<MTLCommandBuffer> cb = [g_q commandBuffer];
@@ -92,6 +128,16 @@ int main(void) {
             [enc endEncoding];
             finish(cb);
             uint32_t *px = out.contents;
+            if (i >= 7) {
+                if (i < 9) continue; // replace the previous scene's history
+                double error = 0;
+                for (int y = 50; y < H-12; ++y) for (int x = 12; x < W-12; ++x)
+                    error += fabs((double)(px[y*W+x]&255) - (pixels[y][x-4]&255));
+                assert(error / ((H-62)*(W-24)) < 2.0);
+                for (int y = 0; y < 38; ++y) for (int x = 23; x < 377; ++x)
+                    assert((px[y*W+x]&255) == (pixels[y][x]&255));
+                continue;
+            }
             double sum[2] = {0}, weight[2] = {0};
             for (int y = 292; y < 348; y++) for (int x = 0; x < W; x++) {
                 int k = x >= 600;
@@ -102,22 +148,74 @@ int main(void) {
             assert(weight[0] && weight[1]);
             assert(fabs(sum[0]/weight[0] - x0 - 23.5) < 2.0);
             assert(fabs(sum[1]/weight[1] - 951.5) < 0.5);
+          }
         }
         mtl_set_framegen(0);
         oot_fg_present_halfway(layer, src, crop, period, &half);
         assert(!timing && !mtl_get_framegen());
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+        assert(!classic_uncapped_period(0.250, 120));
+        assert(!classic_uncapped_period(1./90, 120));
+        assert(!classic_uncapped_period(1./60, 60));
+        assert(classic_uncapped_period(1./60, 120) == 1./60);
+        assert(classic_uncapped_period(1./30, 60) == 1./30);
+        mtl_set_framegen(1);
+        test_time = 10;
+        for (int j = 0; j < 35; j++) {
+            test_time += 0.250;
+            oot_fg_present_halfway(layer, src, crop, 0, &half);
+        }
+        assert(mtl_get_framegen());
+        uint64_t before = g_oot_fg_seq;
+        test_time += 0.035;
+        oot_fg_present_halfway(layer, src, crop, 0, &half);
+        test_time = 0;
+        finish([g_q commandBuffer]);
+        assert(g_oot_fg_seq == before + 1);
+        mtl_set_framegen(0);
+        oot_fg_present_halfway(layer, src, crop, 0, &half);
+#endif
         maximum = 60;
         mtl_set_framegen(1);
         for (int j = 0; j < 30; j++) oot_fg_present_halfway(layer, src, crop, 1./60, &half);
         assert(!timing && !mtl_get_framegen());
         mtl_set_framegen(1);
-        for (int j = 0; j < 31; j++) {
+        // Loading pauses and app suspension produce gaps outside the valid
+        // interpolation window. No midpoint was attempted on these frames.
+        for (int j = 0; j < 35; j++) @autoreleasepool {
+            uint64_t submitted = g_oot_fg_seq;
+            g_oot_fg_last_ts = CACurrentMediaTime() - 0.250;
+            oot_fg_present_halfway(layer, src, crop, 1./30, &half);
+            if (j) assert(submitted == g_oot_fg_seq);
+            finish([g_q commandBuffer]);
+            assert(mtl_get_framegen());
+        }
+        // iPadOS resumes the queue in the inactive state. No drawable
+        // attempts should consume the watchdog or the first active frame.
+        focus = 2;
+        uint64_t suspended = g_oot_fg_seq;
+        for (int j = 0; j < 40; j++)
+            assert(!oot_fg_present_halfway(layer, src, crop, 1./30, &half));
+        assert(suspended == g_oot_fg_seq && mtl_get_framegen());
+        focus = 1;
+        ++since;
+        // Once the input is continuous again the NoDrawable layer must
+        // still trip the actual delivery watchdog.
+        for (int j = 0; j < 32; j++) @autoreleasepool {
+            g_oot_fg_last_ts = CACurrentMediaTime() - 1./30;
             oot_fg_present_halfway(layer, src, crop, 1./30, &half);
             id<MTLCommandBuffer> cb = [g_q commandBuffer];
             [cb commit];
             [cb waitUntilCompleted];
         }
-        assert(!timing && !mtl_get_framegen() && atomic_load(&g_classic_fg_failed));
+        assert(!timing && !mtl_get_framegen() && !atomic_load(&g_classic_fg_failed));
+        assert(!atomic_load(&g_classic_fg_request));
+        mtl_set_framegen(1);
+        oot_fg_present_halfway(layer, src, crop, 1./30, &half);
+        finish([g_q commandBuffer]);
+        assert(mtl_get_framegen());
+        mtl_set_framegen(0);
+        oot_fg_present_halfway(layer, src, crop, 1./30, &half);
         oot_fg_release();
     }
     return 0;

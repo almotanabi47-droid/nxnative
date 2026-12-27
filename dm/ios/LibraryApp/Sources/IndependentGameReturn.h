@@ -62,6 +62,9 @@ void front_ios_classic_request_return(void (^status)(NSString *, BOOL)) {
                         return;
                     }
                     front_ios_classic_release_views();
+#if defined(DM_HAS_VERIFICATION_SAVE)
+                    verificationSaveEnd();
+#endif
                     free(game_argv[0]); free(game_argv[1]);
                     game_argv[0] = game_argv[1] = NULL;
                     void (*returned)(void *) = shelf_returned;

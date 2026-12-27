@@ -146,11 +146,38 @@ run: $(B)/t_album
 $(B)/t_album: t_album.c ../hle_album.c ../hle.h ../dm.h $(GAME_H) | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -I.. $(GINC) -o $@ t_album.c -framework CoreFoundation -framework CoreGraphics -framework ImageIO
 run: $(B)/t_sync_wait
+$(B)/t_sync_wait: ../../games/0100E67012924000/ios16_shelf.h
 $(B)/t_sync_wait: t_sync_wait.c ../../games/0400486024DEC000/ios16_shelf.h t_condvar_stub.c ../hle_thread.c ../hle_os.c ../hle.h ../dm.h $(GAME_H) ../hle_profile.c ../hle_profile.h | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_MODULE_OF -DDM_TEST_GUEST_CLOCK -I.. $(GINC) -o $@ t_sync_wait.c t_condvar_stub.c ../hle_os.c ../hle_profile.c
 sync-wait: $(B)/t_sync_wait
 	$(B)/t_sync_wait
 .PHONY: sync-wait
+
+# Standalone checks for the retained iOS Metal renderer. The last two
+# exercise real GPU commands, so keep this separate from headless runs.
+.PHONY: classic-regression
+classic-regression: $(B)/t_frame_stats $(B)/t_classic_present_pressure $(B)/t_verification_save $(B)/t_classic_border $(B)/t_classic_image_write $(B)/t_classic_photo $(B)/t_classic_bc_upload
+	$(B)/t_classic_bc_upload
+	$(B)/t_frame_stats
+	$(B)/t_classic_present_pressure
+	TMPDIR="$(abspath $(B))" $(B)/t_verification_save
+	$(B)/t_classic_border
+	MTL_DEBUG_LAYER=1 $(B)/t_classic_image_write
+	MTL_DEBUG_LAYER=1 $(B)/t_classic_photo
+$(B)/t_classic_bc_upload: t_classic_bc_upload.c ../../gfx/nvn/legacy/nvn_bc_upload.h ../../gfx/tex/nvn_bcdec.c ../../gfx/tex/nvn_bcdec.h | $(B)
+	$(CLANG) -fblocks -O2 $< ../../gfx/tex/nvn_bcdec.c -o $@
+$(B)/t_frame_stats: t_frame_stats.c ../../ios/Sources/DmFrameStats.h | $(B)
+	$(CLANG) -Wall -Werror $< -o $@
+$(B)/t_classic_present_pressure: t_classic_present_pressure.c ../../gfx/nvn/legacy/nvn_present_pressure.h | $(B)
+	$(CLANG) -Wall -Werror $< -o $@
+$(B)/t_verification_save: t_verification_save.m ../../ios/LibraryApp/Sources/VerificationSave.h ../save_sync.c ../save_sync.h | $(B)
+	$(CLANG) -fobjc-arc -I.. $< ../save_sync.c -framework Foundation -o $@
+$(B)/t_classic_border: t_classic_border.m ../../gfx/nvn/nvn_refl.m ../../gfx/nvn/legacy/nvn_refl.m.inc ../../gfx/nvn/legacy/nvn_refl.h | $(B)
+	$(CLANG) -fobjc-arc -DDM_NVN_LEGACY_RENDERER_TEST $< ../../gfx/nvn/nvn_refl.m -framework Foundation -framework Metal -o $@
+$(B)/t_classic_image_write: t_classic_image_write.m ../../gfx/nvn/legacy/nvn_image_write.h | $(B)
+	$(CLANG) -fobjc-arc $< -framework Foundation -framework Metal -o $@
+$(B)/t_classic_photo: t_classic_photo.m ../../gfx/tex/rgba_to_bc_msl.h ../../gfx/tex/nvn_bcdec.c ../../gfx/tex/nvn_bcdec.h | $(B)
+	$(CLANG) -fobjc-arc $< ../../gfx/tex/nvn_bcdec.c -framework Foundation -framework Metal -o $@
 run: $(B)/t_arbitrate_lock
 $(B)/t_arbitrate_lock: t_arbitrate_lock.c t_condvar_stub.c ../hle_thread.c ../thread.c ../dm.h $(GAME_H) ../hle_profile.c | $(B)
 	$(CLANG) -O1 -g -Wall -Werror -Wno-unused-function -DDM_TEST_THREAD_ENTER -DDM_TEST_REAL_THREAD -I.. $(GINC) -o $@ t_arbitrate_lock.c t_condvar_stub.c ../thread.c ../hle_profile.c

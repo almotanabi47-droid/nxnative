@@ -113,9 +113,8 @@ static id<MTLLibrary> sampler_limit_library(NSString *key, id<MTLLibrary> origin
     }
 
     NSData *source = reason ? nil : [NSData dataWithContentsOfFile:[directory stringByAppendingPathComponent:name]];
-    NSData *base = reason ? nil : [NSData dataWithContentsOfFile:
-        [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]]
-        options:NSDataReadingMappedIfSafe error:nil];
+    NSData *base = reason ? nil : nvn_shader_data(g_msl_dir,
+        [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]]);
     if (!reason && (![record[@"source_sha256"] isEqual:nonpoint_digest(source)] ||
         ![record[@"base_library_sha256"] isEqual:nonpoint_digest(base)] ||
         ![record[@"reflection_sha256"] isEqual:nonpoint_digest(reflection)]))

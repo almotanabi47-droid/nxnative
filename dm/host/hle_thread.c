@@ -653,6 +653,10 @@ static uintptr_t retire_frame_pc(uintptr_t saved) {
 #if defined(DM_OOT_LEGACY_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE)
 #include "../games/0400486024DEC000/ios16_shelf.h"
 #endif
+#if defined(DM_TEST_WITCHER_WAIT) || (TARGET_OS_IOS && defined(DM_CLASSIC_SHELF_LIFECYCLE) && DM_GAME_PROGRAM_ID == 0x0100E67012924000ull)
+#define DM_WITCHER_WAIT_WALK 1
+#include "../games/0100E67012924000/ios16_shelf.h"
+#endif
 static int retire_walk_to_root(thr_t *t, uintptr_t fp, int poll_hook) {
     (void)poll_hook;
     uintptr_t top = t->retirement_stack_top;
@@ -660,7 +664,7 @@ static int retire_walk_to_root(thr_t *t, uintptr_t fp, int poll_hook) {
     t->retire_reason = "no root";
     if (!t->retirement_root || top < 16) return 0;
     int alternate = 0;
-#if defined(DM_OOT_LEGACY_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE)
+#if (defined(DM_CLASSIC_SHELF_LIFECYCLE) && defined(DM_OOT_LEGACY_RENDERER)) || defined(DM_WITCHER_WAIT_WALK)
     uintptr_t previous = 0;
 #endif
     t->retire_reason = "frame range";
@@ -699,6 +703,15 @@ static int retire_walk_to_root(thr_t *t, uintptr_t fp, int poll_hook) {
         }
         if (!poll_hook && t->retirement_worker_sp && t->last_svc == 0x1c && n > 0) {
             uintptr_t record = oot_timer_parent(fp, top, previous, pair[1]);
+            if (record) pair[0] = record;
+        }
+        previous = pair[1];
+#elif defined(DM_WITCHER_WAIT_WALK)
+        if (!poll_hook && n == 1 && t->last_svc == 0x1c &&
+            (t->retirement_root == (uintptr_t)dm_guest_worker_end || t->retirement_root == (uintptr_t)dm_guest_main_end) &&
+            (pair[0] <= fp || pair[0] > top - 16)) {
+            uintptr_t record = witcher_wait_record(fp, top, previous, pair[1],
+                                                     t->retirement_root == (uintptr_t)dm_guest_worker_end);
             if (record) pair[0] = record;
         }
         previous = pair[1];

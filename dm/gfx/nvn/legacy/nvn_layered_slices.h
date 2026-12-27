@@ -16,7 +16,8 @@ static id<MTLLibrary> layered_slice_library(NSString *key, id<MTLLibrary> origin
         ![manifest[@"kind"] isEqual:@"layered-slices-v1"]) reason = @"Missing or mismatched layered-v1 companion manifest";
     NSDictionary *record = manifest[@"shaders"][key];
     if (!reason && !record) return original;
-    NSData *base = reason ? nil : [NSData dataWithContentsOfFile:[g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]] options:NSDataReadingMappedIfSafe error:nil];
+    NSData *base = reason ? nil : nvn_shader_data(g_msl_dir,
+        [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]]);
     NSDictionary *meta = reason ? nil : [NSJSONSerialization JSONObjectWithData:reflection options:0 error:nil];
     BOOL supported = [record[@"supported"] isEqual:@YES] && [record[@"proof"] isEqual:@"instance-layer-pure-v1"] &&
         [record[@"slot"] isEqual:@30];

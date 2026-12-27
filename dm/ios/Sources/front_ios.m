@@ -19,6 +19,7 @@
 #include <unistd.h>
 #include "front.h"
 #include "session_events.h"
+#include "DmFrameStats.h"
 #import "front_hdr_apple.h"
 #include "hle.h"
 #include "dm.h"
@@ -512,6 +513,13 @@ static UILabel *front_ios_fps_label(void) {
     __block uint64_t n0, shown0;
     uint64_t real;
     mtl_framegen_counts(&n0, &shown0, &real);
+    int mtl_get_framegen(void);
+    int dm_focus_now(void);
+    uint64_t dm_focus_in_since(void);
+    const char *trace = getenv("DM_FRAMEGEN_TRACE");
+    BOOL traceFrames = trace && !strcmp(trace, "1");
+    __block DmFrameSnapshot prior = {0};
+    if (traceFrames) prior = (DmFrameSnapshot){n0, shown0, real, dm_focus_in_since(), mtl_get_framegen(), dm_focus_now() == 1};
     BOOL chinese = [dm_quit_language(dm_quit_current_language()) hasPrefix:@"zh"];
 #else
     __block uint64_t n0 = mtl_present_count();
@@ -522,9 +530,18 @@ static UILabel *front_ios_fps_label(void) {
 #if defined(DM_OOT_LEGACY_RENDERER) || defined(DM_ZA_RETAINED_202_INPUTS) || defined(DM_CLASSIC_FRAMEGEN)
         uint64_t n, shown, realNow;
         mtl_framegen_counts(&n, &shown, &realNow);
-        int mtl_get_framegen(void);
+        int enabled = mtl_get_framegen();
+        if (traceFrames) {
+            DmFrameSnapshot cur = {n, shown, realNow, dm_focus_in_since(), enabled, dm_focus_now() == 1};
+            DmFrameDelta delta;
+            if (dm_frame_delta(prior, cur, dt, &delta))
+                LOG("[fg] t=%.3f dt=%.3f enabled=%d submitted=%llu real=%llu generated=%llu",
+                    now, dt, enabled, (unsigned long long)delta.submitted,
+                    (unsigned long long)delta.real, (unsigned long long)delta.generated);
+            prior = cur;
+        }
         if (dt > 0 && dt < 1.5) {
-            if (mtl_get_framegen())
+            if (enabled)
                 l.text = [NSString stringWithFormat:chinese ? @"\u6E38\u620F %.0f \u00B7 \u663E\u793A %.0f" : @"Game %.0f \u00B7 Display %.0f", (n-n0)/dt, (shown-shown0)/dt];
             else l.text = [NSString stringWithFormat:@"%.0f fps", (n-n0)/dt];
             [l.superview setNeedsLayout];

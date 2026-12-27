@@ -1,5 +1,5 @@
 #pragma once
-// Tier 1 scalar 2D border correction. The companion and its reflection are
+// Tier 1 scalar border correction. The companion and its reflection are
 // bound to the unmodified shader library; other source companions do not compose.
 static id<MTLLibrary> border_mask_library(NSString *key, id<MTLLibrary> original,
         NSData *reflection, NSDictionary *json, int specialized,
@@ -18,16 +18,31 @@ static id<MTLLibrary> border_mask_library(NSString *key, id<MTLLibrary> original
     if (![record[@"supported"] isEqual:@YES]) return original;
     NSString *reason = nil;
     if (specialized) reason = @"Border mask cannot be combined with another source companion";
-    if (!reason && (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:@DMSH_CHAIN] ||
+#ifdef NVN_INPUT_CHAIN
+    NSString *expectedChain = @(NVN_INPUT_CHAIN);
+#else
+    NSString *expectedChain = @DMSH_CHAIN;
+#endif
+    NSArray *removed = record[@"removed"];
+    BOOL proof = [record[@"proof"] isEqual:@"transparent-zero-r16-mask-v1"] && !removed;
+#ifdef NVN_INPUT_CHAIN
+    if ([removed isKindOfClass:NSArray.class] && removed.count)
+        proof = [record[@"proof"] isEqual:@"transparent-zero-r16-mask-pruned-v1"];
+#endif
+    if (!reason && (![manifest[@"schema"] isEqual:@1] || ![manifest[@"chain"] isEqual:expectedChain] ||
         ![manifest[@"kind"] isEqual:@"border-mask-v1"] ||
-        ![record[@"proof"] isEqual:@"transparent-zero-r16-mask-v1"])) reason = @"Unproven border-mask manifest";
+        !proof)) reason = @"Unproven border-mask manifest";
     NSString *source_name = [key stringByAppendingString:@".metal"], *json_name = [key stringByAppendingString:@".json"];
     if (!reason && (![record[@"source"] isEqual:source_name] || ![record[@"lowered_reflection"] isEqual:json_name] ||
         ![key isEqual:key.lastPathComponent])) reason = @"Invalid border-mask resource path";
     NSData *source = reason ? nil : [NSData dataWithContentsOfFile:[directory stringByAppendingPathComponent:source_name]];
     NSData *lowered_data = reason ? nil : [NSData dataWithContentsOfFile:[directory stringByAppendingPathComponent:json_name]];
-    NSData *base = reason ? nil : [NSData dataWithContentsOfFile:
-        [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]] options:NSDataReadingMappedIfSafe error:nil];
+    NSString *basePath = [g_msl_dir stringByAppendingPathComponent:[key stringByAppendingString:@".metallib"]];
+#ifdef NVN_INPUT_CHAIN
+    NSData *base = reason ? nil : nvn_shader_data(g_msl_dir, basePath);
+#else
+    NSData *base = reason ? nil : [NSData dataWithContentsOfFile:basePath options:NSDataReadingMappedIfSafe error:nil];
+#endif
     if (!reason && (![record[@"source_sha256"] isEqual:nonpoint_digest(source)] ||
         ![record[@"lowered_reflection_sha256"] isEqual:nonpoint_digest(lowered_data)] ||
         ![record[@"reflection_sha256"] isEqual:nonpoint_digest(reflection)] ||
@@ -47,10 +62,19 @@ static id<MTLLibrary> border_mask_library(NSString *key, id<MTLLibrary> original
         if (![mask_name isKindOfClass:NSString.class] || ![texture_name isKindOfClass:NSString.class] || ![sampler_name isKindOfClass:NSString.class]) { reason = @"Invalid border-mask proof identifier"; break; }
         NSMutableDictionary *mask = by_name[mask_name], *sampler = by_name[sampler_name]; NSDictionary *texture = by_name[texture_name];
         if (!mask || !sampler || !texture || [used containsObject:mask_name] ||
+#ifdef NVN_INPUT_CHAIN
+            ![texture[@"kind"] isEqual:@"tex"] || ![sampler[@"kind"] isEqual:@"samp_tex"] ||
+            ![texture[@"reg"] isEqual:sampler[@"reg"]] || sampler[@"border_bit"] ||
+#endif
             ![mask_name isEqual:[sampler_name stringByAppendingString:@"_w"]] ||
             ![mask[@"msl_type"] isEqual:@"sampler"] || ![sampler[@"msl_type"] isEqual:@"sampler"] ||
             ![mask[@"border_bit"] isEqual:conversion[@"border_bit"]] || ![mask[@"arg_id"] isEqual:conversion[@"arg_id"]] ||
-            ![texture[@"msl_type"] isEqual:@"texture2d<float>"] ||
+            !([texture[@"msl_type"] isEqual:@"texture2d<float>"]
+#ifdef NVN_INPUT_CHAIN
+              || [texture[@"msl_type"] isEqual:@"texture2d_array<float>"]
+              || [texture[@"msl_type"] isEqual:@"texturecube<float>"]
+#endif
+            ) ||
             !([texture[@"kind"] isEqual:@"tex"] || [texture[@"kind"] isEqual:@"tex_ubo"]) ||
             ![mask[@"kind"] isEqual:sampler[@"kind"]] || ![mask[@"reg"] isEqual:sampler[@"reg"]]) {
             reason = @"Border-mask conversion does not match original binding"; break;
@@ -58,6 +82,21 @@ static id<MTLLibrary> border_mask_library(NSString *key, id<MTLLibrary> original
         [used addObject:mask_name]; NSNumber *aid = mask[@"arg_id"], *bit = mask[@"border_bit"];
         [mask setDictionary:texture]; mask[@"msl_name"] = mask_name; mask[@"arg_id"] = aid; mask[@"border_mask"] = @YES;
         sampler[@"border_mask_sampler"] = @YES; sampler[@"border_bit"] = bit;
+    }
+    // A shader can still exceed the limit after converting every eligible
+    // border twin. Only drop exact, unused scalar sampler bindings. Never
+    // renumber a resource or remove a sampler now used by a mask.
+    for (id item in reason ? @[] : removed) {
+        NSDictionary *entry = [item isKindOfClass:NSDictionary.class] ? item : nil;
+        NSString *name = entry[@"msl_name"];
+        NSDictionary *binding = [name isKindOfClass:NSString.class] ? by_name[name] : nil;
+        if (![binding isEqual:entry] || ![binding[@"msl_type"] isEqual:@"sampler"] ||
+            ![binding[@"kind"] isKindOfClass:NSString.class] || ![binding[@"kind"] hasPrefix:@"samp"] ||
+            binding[@"border_mask_sampler"] || [used containsObject:name]) {
+            reason = @"Invalid border-mask sampler removal"; break;
+        }
+        [used addObject:name];
+        [bindings removeObjectIdenticalTo:binding];
     }
     expected[@"bindings"] = bindings;
     NSInteger count = sampler_limit_count(bindings);

@@ -244,6 +244,46 @@ def retained_profile_inputs(title, source, manifest, modules, version, minimum, 
     return chain, fixups
 
 
+WITCHER_TITLE = '0100E67012924000'
+
+
+def compact_redengine_image(executable, section, fixups):
+    """Apply the upstream 4.04b allocator and histogram fixes to the new iOS link only."""
+    ids = {'main': 'b151a224a429f9a73abb05c5a3de9468', 'sdk': 'd5a1029a57d8cd4fdf4eacad87b0cfd0'}
+    if set(fixups) != set(ids) or any('# BUILD_ID\t' + bid not in fixups[m].splitlines()
+                                      for m, bid in ids.items()):
+        raise ValueError('Unexpected REDengine module build')
+    if not section or section[1] != 0x47e8000 or '# TEXT_END\t0x1f7b070' not in fixups['main'].splitlines():
+        raise ValueError('Unexpected REDengine image layout')
+    # The retained modules predate dm/tools/engine_patches.py's
+    # _locate_redengine_va_reserve and redengine_histogram_clear_barrier_404.
+    # See dm/games/0100E67012924000/README.md for these main-relative sites.
+    changes = (
+        (0x89e8, 0xd2c00181, 0xd2b60001),  # 48 GiB -> 2.75 GiB
+        (0x4dbc, 0xd2c00049, 0xd2a30009),  # 8 GiB -> 384 MiB
+        (0x4de0, 0xd2c00109, 0xd2b20009),  # 32 GiB -> 2.25 GiB
+        (0xf58d54, 0xd65f03c0, 0x14000000 | (((0x864d80 - 0xf58d54) // 4) & 0x3ffffff)),
+    )
+    offset, length = section
+    with executable.open('r+b') as stream:
+        if offset < 0 or offset + length > os.fstat(stream.fileno()).st_size:
+            raise ValueError('Truncated REDengine image')
+        stream.seek(offset + 0x864d80)
+        if stream.read(16) != bytes.fromhex('fe0f1ff85bdbff97082841f921048052'):
+            raise ValueError('Unexpected REDengine barrier wrapper')
+        current = []
+        for site, original, compact in changes:
+            stream.seek(offset + site)
+            current.append(struct.unpack('<I', stream.read(4))[0])
+        if current == [c for _, _, c in changes]:
+            return
+        if current != [v for _, v, _ in changes]:
+            raise ValueError('Unrecognized or partial REDengine memory layout')
+        for site, _, replacement in changes:
+            stream.seek(offset + site)
+            stream.write(struct.pack('<I', replacement))
+
+
 def retained_memory_profile(title, fixups, work, env):
     """Apply the measured heap split only to the provisional Storm 4 profile."""
     if title != '010020100CF62000':
@@ -637,6 +677,8 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
 
     if retained_arceus or retained_profile:
         common.append('-DDM_RETAINED_CURRENT_HOST=1')
+        if title == WITCHER_TITLE:
+            common.append('-DDM_TONTON_COMPACT_REDENGINE=1')
         stamp = 'e654725b39b5' if retained_arceus else RETAINED_PROFILES[title][4]
         if stamp:
             common.append(f'-DDM_RETAINED_INPUT_STAMP="{stamp}"')
@@ -731,6 +773,9 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
                                  'UserNotifications', 'Photos', 'ImageIO', 'UniformTypeIdentifiers') for arg in ('-framework', f)],
                  '-lz', '-lc++', '-o', str(executable)]
     call_logged(link, build_dir / 'link.log')
+    if retained_profile and title == WITCHER_TITLE:
+        from build_game_framework import host_sections
+        compact_redengine_image(executable, host_sections(executable).get(('__TEXT', '__dmmainimg')), fixups)
     subprocess.run([sys.executable, str(ios / 'tools/set_text_maxprot.py'), str(executable)],
                    env=env, check=True)
     exported = subprocess.check_output(['xcrun', 'nm', '-gUj', str(executable)], env=env, text=True).splitlines()

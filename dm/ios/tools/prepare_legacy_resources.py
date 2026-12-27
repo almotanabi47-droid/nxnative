@@ -22,6 +22,22 @@ def module(tools, name):
     return mod
 
 
+def prepare_masks(source, cache, libraries, chain, target, samplers):
+    renderer = source / 'dm/gfx/nvn/legacy/nvn_mtl_legacy.inc'
+    if (target != 'a10x' or not any(r.get('supported') is False for r in samplers.values())
+            or not renderer.is_file() or '#include "../oot16/nvn_border_mask.h"' not in renderer.read_text()):
+        return []
+    tools = source / 'dm/ios/tools'
+    masks = module(tools, 'export_border_mask_sources').export(
+        cache, libraries, libraries / 'border-mask-v1', chain)
+    keys = sorted(k for k, v in masks.items() if v.get('supported') is True)
+    if keys:
+        module(tools, 'validate_shader_companions').validate_manifest(
+            libraries, chain, dict(directory='border-mask-v1', kind='border-mask-v1',
+                                   required_records=keys), {}, set())
+    return keys
+
+
 def prepare(source, cache, libraries, report):
     tools = source / 'dm/ios/tools'
     match = re.search(r'#define DMSH_CHAIN "([a-f0-9]+)"',
@@ -95,7 +111,16 @@ def prepare(source, cache, libraries, report):
         exported = module(tools, name).export(cache, libraries, libraries / folder, chain)
         result['exports'][folder] = len(exported) if isinstance(exported, dict) else exported
         if isinstance(exported, dict):
+            masks = set()
+            if folder == 'sampler-limit-v1':
+                keys = prepare_masks(source, cache, libraries, chain, target, exported)
+                if keys:
+                    result['border_mask_shaders'] = keys
+                    result['exports']['border-mask-v1'] = len(keys)
+                    masks.update(keys)
             for key, record in exported.items():
+                if key in masks:
+                    continue
                 if record.get('supported') is False and folder in native_companion_kinds:
                     result['native_companions_not_required'].append({'shader': key, 'kind': folder})
                 elif record.get('supported') is False:

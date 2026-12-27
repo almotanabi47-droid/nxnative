@@ -1,6 +1,8 @@
 // Real synchronization SVCs and relative waits with the replay clock pinned.
 // Hold G across notification and clear to make the lost-notification window deterministic.
 #define DM_TEST_GUEST_EXIT_WATCH 1
+#define DM_TEST_WITCHER_WAIT 1
+static const char dm_guest_worker_end[] = "worker", dm_guest_main_end[] = "main";
 #include "../hle_thread.c"
 #include <assert.h>
 #include <sys/wait.h>
@@ -389,8 +391,54 @@ static void check_network_wait_frames(void) {
     test_main.build_id[0] = 'e';
 }
 
+static void check_witcher_wait_frames(void) {
+    static const unsigned sites[][4] = {
+        {0x1244a4, 0x14f8c, 0xa0, 1}, {0x128518, 0x26dec, 0x30, 1},
+        {0x128518, 0x81ee98, 0x470, 1}, {0x128518, 0x496064, 0xb490, 0},
+        {0x128518, 0x495e00, 0xb490, 0},
+    };
+    strcpy(test_sdk.build_id, "d5a1029a57d8cd4fdf4eacad87b0cfd0");
+    strcpy(test_main.build_id, "b151a224a429f9a73abb05c5a3de9468");
+    for (unsigned i = 0; i < sizeof sites / sizeof sites[0]; i++) {
+        const unsigned *site = sites[i];
+        _Alignas(16) uintptr_t stack[0xb500 / sizeof(uintptr_t)] = {0};
+        uintptr_t *fp = stack + 8, *saved = fp + site[2] / sizeof *fp;
+        uintptr_t root = (uintptr_t)(site[3] ? dm_guest_worker_end : dm_guest_main_end);
+        thr_t t = {.last_svc = 0x1c, .retirement_root = root, .retirement_stack_top = (uintptr_t)(saved + 4)};
+        stack[0] = (uintptr_t)fp;
+        stack[1] = TEST_SDK + site[0];
+        fp[0] = 1; // x29 is data, not a frame address
+        fp[1] = TEST_MAIN + site[1];
+        saved[0] = (uintptr_t)(saved + 2);
+        saved[1] = TEST_GUEST_PC;
+        saved[3] = root;
+        assert(retire_walk_to_root(&t, (uintptr_t)stack, 0));
+        assert(!retire_walk_to_root(&t, (uintptr_t)stack, 1));
+        t.last_svc = 0x18;
+        assert(!retire_walk_to_root(&t, (uintptr_t)stack, 0));
+        t.last_svc = 0x1c;
+        test_main.build_id[0] = '0';
+        assert(!retire_walk_to_root(&t, (uintptr_t)stack, 0));
+        test_main.build_id[0] = 'b';
+        stack[1] += 4;
+        assert(!retire_walk_to_root(&t, (uintptr_t)stack, 0));
+        stack[1] -= 4;
+        saved[1] = 0x1234; // native boundary
+        assert(!retire_walk_to_root(&t, (uintptr_t)stack, 0));
+        saved[1] = TEST_GUEST_PC;
+        saved[2] = (uintptr_t)stack;
+        assert(!retire_walk_to_root(&t, (uintptr_t)stack, 0));
+        saved[2] = 0;
+        t.retirement_stack_top = (uintptr_t)(saved + 1);
+        assert(!retire_walk_to_root(&t, (uintptr_t)stack, 0));
+    }
+    strcpy(test_sdk.build_id, "1643a838814f9c10c696f930ed681e7f");
+    strcpy(test_main.build_id, "e0f3ccfaf50065ae4ea01eb5aeb13b1a");
+}
+
 static void retirement_boundaries(int managed) {
     check_network_wait_frames();
+    check_witcher_wait_frames();
     // The coordinator is a shell thread, excluded from the guest registry.
     assert(!pthread_key_create(&g_keythr, NULL));
     retire_test clean = {.t = new_thread()}, native = {.t = new_thread(), .native_frame = 1};

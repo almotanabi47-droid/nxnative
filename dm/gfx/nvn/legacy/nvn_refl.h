@@ -41,6 +41,7 @@ typedef struct {
     uint8_t atom;            // IMG: the shader runs image atomics on it (dmsh_build.py "atomic"): the texture must allow Metal's texture atomics (nvn_mtl.m dummy_img_atomic)
     uint8_t samp_raw;        // SAMPU: SeparateSamplerId stores an unshifted 12-bit ID.
     uint8_t bw;              // SAMP / SAMPT / SAMPU / SAMPI: a twin sampler for border colours (dmsh_build.py border_emu), its bit in the BORDER block + 1; 0 = an ordinary sampler binding
+    uint8_t border_mask, border_mask_sampler;
 } nvn_rbind;
 static inline unsigned nvn_refl_sampler_id(const nvn_rbind *b, uint32_t word) {
     return (word >> (b->samp_raw ? 0 : 20)) & 0xfff;

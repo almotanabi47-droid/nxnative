@@ -9,12 +9,30 @@ import sys
 import unittest
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[3] / 'scripts'))
-from tonton_compatible_install import (gl_entries, relocated_shader_env, seed_extella_link,
+from tonton_compatible_install import (gl_entries, relocated_shader_env, repair_stale_shader_env, seed_extella_link,
                                       seed_retained_link, stage_gl_extension,
                                       verify_bundled_gl, verify_link_resources)
 
 
 class RelocatedShaderEnvironment(unittest.TestCase):
+    def test_older_container_only_when_missing_and_same_slot(self):
+        root = '/var/mobile/Containers/Data/Application/'
+        old = root + 'AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA'
+        live = root + 'BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB'
+        title = '010029b0118e8000'
+        line = f'DM_MSL_DIR={old}/Documents/Games/{title}/Resources/msl\r\n'
+        custom = line.replace(title, '01001f5010dfa000') + line.replace('/msl', '/msl-custom')
+        original = (line + custom).encode()
+        bridge = Mock()
+        bridge.run.return_value = ''
+        self.assertEqual(repair_stale_shader_env(bridge, original, title, live), original)
+        bridge.run.return_value = 'missing'
+        fixed = repair_stale_shader_env(bridge, original, title, live)
+        self.assertEqual(fixed, (line.replace(old, live) + custom).encode())
+        bridge.reset_mock()
+        self.assertEqual(repair_stale_shader_env(bridge, fixed, title, live), fixed)
+        bridge.run.assert_not_called()
+
     def test_repair_is_scoped_to_default_paths(self):
         old = '/var/mobile/Containers/Data/Application/AAAAAAAA-AAAA-AAAA-AAAA-AAAAAAAAAAAA'
         new = '/var/mobile/Containers/Data/Application/BBBBBBBB-BBBB-BBBB-BBBB-BBBBBBBBBBBB'
@@ -51,7 +69,9 @@ class ExtellaPrewarm(unittest.TestCase):
                 self.assertFalse(seed_extella_link(folder, dict(manifest, min_os='26.0'), stamp))
                 self.assertTrue(seed_extella_link(folder, manifest, stamp))
                 rows = [r for r in seed.read_text().splitlines() if not r.startswith('#')]
-                self.assertEqual(len(rows), 304)
+                self.assertEqual(len(rows), 389)
+                self.assertTrue(any(bytes.fromhex(row[2:]).startswith(b'8d29e0942d362cde_b')
+                                    for row in rows))
                 self.assertEqual(len(set(rows)), len(rows))
                 for row in rows:
                     self.assertRegex(row, r'^R\t[0-9a-f]{896}$')
@@ -81,6 +101,9 @@ class ExtellaPrewarm(unittest.TestCase):
                 seed_retained_link(bridge, '/app')
             self.assertNotIn('mv --', bridge.run.call_args.args[0])
             read.side_effect = [previous, digest, previous, digest]
+            self.assertTrue(seed_retained_link(bridge, '/app'))
+            tutorial = '6254eb64f1fa6a2214c9ee1bd81359d100e22b061b5736f44c1a66e16a032399'
+            read.side_effect = [tutorial, digest, tutorial, digest]
             self.assertTrue(seed_retained_link(bridge, '/app'))
         command, = bridge.run.call_args.args
         self.assertIn('1:2:240133:3:501:501:644', command)

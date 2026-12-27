@@ -42,10 +42,21 @@ def functions(source):
 
 
 def pure(meta):
-    return all(binding.get("kind") in READ_ONLY and not binding.get("rw") and
-               "access::write" not in binding.get("msl_type", "") and
-               "access::read_write" not in binding.get("msl_type", "")
-               for binding in meta.get("bindings", []))
+    border = False
+    for binding in meta.get("bindings", []):
+        ty = binding.get("msl_type", "")
+        if (binding.get("rw") or binding.get("atomic") or
+                "access::write" in ty or "access::read_write" in ty):
+            return False
+        if binding.get("kind") == "border":
+            # Generated border colours are a read-only constant bank. They
+            # don't write an image or depend on the layer selected for replay.
+            if border or binding.get("msl_name") != "dm_border" or ty != "constant dm_border_t*":
+                return False
+            border = True
+        elif binding.get("kind") not in READ_ONLY:
+            return False
+    return True
 
 
 def prove_layer(body):

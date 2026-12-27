@@ -66,3 +66,30 @@ On the A10X iPad running iPadOS 17.7.11 and Gamebox 60.172, the
 training arena loaded and attack input registered damage. The arena
 and health bars drew at 43–48 fps. Both fighters were invisible, so
 the arena does not yet pass gameplay validation.
+
+### Retained M2 fighter rendering (2026-12-26)
+
+The retained 1.3.3 build uses 166 stages from a3a5cfdab59c. With this
+specific baseline, set `pokken_nx` in the local signing configuration to
+the extracted NX directory. The staging step runs
+`dm/ios/tools/export_pokken_stages.py` once. Subsequent builds reuse the
+signed set. The 35 additional DRP stages have their own reflection,
+integer outputs and non-point vertex libraries. Keep the original stage
+map and point entries intact.
+
+Completing the map and resolving triangle PSO errors alone left both
+fighters invisible. In frame 4500 of free training, 16 transform-feedback
+draws prepared the fighter geometry. The legacy shaders 79966d1954052bc6
+and 7576af11f62b1b1b test the vertex index against `dm_tf.args.x` at
+vertex buffer 14. Always reflect the feedback pipeline for this title.
+Bind the 64-byte capture block only when the actual shader declares it.
+The byte counter recorded at draw submission cannot prove GPU writes.
+
+On an M2 iPad with iPadOS 16.1, 60.619 restored both fighters in Gengar
+and Pikachu free training and in two rounds of Lucario CPU battle,
+including phase shifts and the result screen. Frame generation was
+tested both on and off. Under heat, the CPU battle with interpolation
+had a median of 51 game FPS and 102.5 displayed FPS. The following round
+without interpolation had a median of 60 game FPS. The rounds differ in
+action and duration. Returning to the library from the gear menu still
+failed at the result screen. A10X has not been retested with this fix.

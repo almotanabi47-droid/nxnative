@@ -328,6 +328,8 @@ def stage_signed_update(framework, conf, work, minimum, *, gl_extensions=None):
         extra = []
         for title, directory in (gl_extensions or {}).items():
             extra.extend(stage_gl_extension(app, title, directory))
+        if manifest.get('title_id') == '0100B3F000BE2000' and manifest.get('chain') == 'b-a3a5cfdab59c':
+            extra.extend(stage_pokken_stages(arc, prefix, manifest, app, conf.get('pokken_nx')))
         old_info = app / 'Info.plist'
         old_info.write_bytes(plistlib.dumps(dict(original, CFBundleVersion=conf['app_version'])))
         shutil.copy2(profile, app / 'embedded.mobileprovision')
@@ -389,6 +391,23 @@ def relocated_shader_env(contents, title, old_container, new_container):
     return contents
 
 
+def repair_stale_shader_env(bridge, contents, title, container):
+    # A device may have skipped a repair during an earlier install. Only
+    # consider standard overrides for this slot in a vanished iOS container.
+    pattern = (rb'(?m)^[ \t]*(?:DM_MSL_DIR|DM_NVN_SHMAP|DM_ROMFS_OVERLAY)='
+               rb'(/var/mobile/Containers/Data/Application/'
+               rb'[0-9A-Fa-f]{8}(?:-[0-9A-Fa-f]{4}){3}-[0-9A-Fa-f]{12})/')
+    for raw in sorted(set(re.findall(pattern, contents))):
+        old = raw.decode('ascii')
+        if old == container:
+            continue
+        updated = relocated_shader_env(contents, title, old, container)
+        if updated != contents and bridge.run(
+                f'if test ! -e {Q(old)} && test ! -L {Q(old)}; then echo missing; fi') == 'missing':
+            contents = updated
+    return contents
+
+
 def repair_relocated_shader_envs(bridge, old_container, new_container, titles=None):
     check(DATA_PATH.fullmatch(old_container) and DATA_PATH.fullmatch(new_container)
           and old_container != new_container, 'Expected distinct verified app containers')
@@ -411,6 +430,7 @@ def repair_relocated_shader_envs(bridge, old_container, new_container, titles=No
         fi''')
         original = base64.b64decode(data)
         new = relocated_shader_env(original, title, old_container, new_container)
+        new = repair_stale_shader_env(bridge, new, title, new_container)
         if new == original:
             continue
         piece = bridge.send(new)
@@ -521,6 +541,53 @@ def verify_za_resources(bridge, target, manifest, framework):
         check(link_file_digest(bridge, path) == expected, 'Z-A table mismatch: ' + name)
 
 
+def stage_pokken_stages(archive, prefix, manifest, app, nx):
+    """Reuse a complete signed set, or export it once into the unsigned staging area."""
+    resources = app / 'GameResources/0100b3f000be2000/Resources'
+    target = resources / 'msl/b-1deb92fd5515'
+    extra = []
+    if not target.exists():
+        check(nx and Path(nx).is_dir(), 'Pokken 1.3.3 needs pokken_nx pointing to its extracted NX directory')
+        tool = Path(__file__).resolve().parents[1] / 'dm/ios/tools/export_pokken_stages.py'
+        command(sys.executable, str(tool), str(nx), str(resources))
+        extra = sorted(target.iterdir())
+    verify_pokken_stages(archive, prefix, manifest, app)
+    return extra
+
+
+def verify_pokken_stages(archive, prefix, manifest, app):
+    """The auxiliary DRP set fills only missing keys in the signed 1.3.3 cartridge."""
+    title = '0100B3F000BE2000'
+    check(manifest.get('title_id') == title and manifest.get('min_os') == '16.1'
+          and manifest.get('package_version') == 'v458752' and manifest.get('chain') == 'b-a3a5cfdab59c'
+          and manifest.get('framework') == f'DmGame{title}.framework'
+          and manifest.get('modules') == ['main', 'subsdk0', 'subsdk1', 'sdk'], 'Unexpected Pokken build')
+    resources = f'GameResources/{title.lower()}/Resources/'
+    table = archive.read(prefix + resources + 'dm/shader_map.tsv')
+    check(hashlib.sha256(table).hexdigest() == '6b4247cc5e985fcc131a64970b4e9667668bd2b0fbc466624f69f43be6767d7c'
+          and (app / resources / 'dm/shader_map.tsv').read_bytes() == table, 'Pokken base map mismatch')
+    stamp = archive.read(prefix + resources + 'msl/b-a3a5cfdab59c/inputs.tsv').decode().splitlines()
+    check(f'game\t{title}' in stamp and 'inputs\t630f2eae8c73' in stamp, 'Pokken base inputs mismatch')
+    chain = '1deb92fd5515'
+    extra = app / resources / 'msl' / ('b-' + chain)
+    stages = json.loads((extra / 'drp.json').read_bytes())
+    digest = hashlib.sha256(json.dumps(stages, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
+    check(digest == 'fb6b3ee1f690eb9ddae2627636d68d92fffa348351383fd0f9234f356dbb6785', 'Pokken DRP key mismatch')
+    for key, stage in stages.items():
+        name = key + '_b'
+        reflection = json.loads((extra / (name + '.json')).read_bytes())
+        check(key.encode() not in table and reflection.get('key') == name and reflection.get('chain') == chain
+              and reflection.get('stage') == {'vertex': 'vs', 'pixel': 'ps'}[stage]
+              and (extra / (name + '.metallib')).read_bytes().startswith(b'MTLB'),
+              'Invalid Pokken DRP stage ' + key)
+        if stage == 'vertex':
+            check((extra / (name + '_np.metallib')).read_bytes().startswith(b'MTLB'),
+                  'Invalid Pokken non-point vertex stage ' + key)
+        if reflection.get('entry_u_side'):
+            check((extra / (name + 'x.metallib')).read_bytes().startswith(b'MTLB'),
+                  'Invalid Pokken integer output stage ' + key)
+
+
 def verify_link_resources(bridge, target, manifest, framework):
     """Require the original 1.0.2 shader set and all eight module tables on device."""
     check(manifest.get('title_id') == '010051400B17A000' and manifest.get('min_os') == '16.1'
@@ -568,7 +635,9 @@ def seed_retained_link(bridge, target):
     if int(identity.split(':')[2]) > 1024 * 1024:
         return False
     before = link_file_digest(bridge, path)
-    if before not in (empty, previous):
+    # Exact 304-pipeline LINK seed, before the 1.0.2 sector-clear capture.
+    tutorial = '6254eb64f1fa6a2214c9ee1bd81359d100e22b061b5736f44c1a66e16a032399'
+    if before not in (empty, previous, tutorial):
         return False
     data = link_prewarm()
     digest = hashlib.sha256(data).hexdigest()
@@ -587,6 +656,59 @@ def seed_retained_link(bridge, target):
         mv -- {Q(piece)} {Q(path)}''')
     check(link_file_digest(bridge, path) == digest, 'LINK installed seed mismatch')
     return True
+
+
+# Render keys only. Both the retained code and shader inputs must match.
+# Do not merge a test capture into the player's pso_user.tsv.
+M2_PREWARM = {
+    '0100E67012924000': ('v262144', 'b-a3a5cfdab59c', 'eddb645ae72c', ['main', 'sdk'],
+                         'f1874d80565cf3568bb97361c62058b8bfe4f82efd67bed4a3d8b641a54140a0'),
+    '01001F5010DFA000': ('v262144', 'b-ea90ed511690', 'e654725b39b5', ['main', 'subsdk1', 'sdk'],
+                         'babb2c5c7cf0610915ef88c9aea767425368c2428c284dcba313942852afbd56'),
+    '01008F6008C5E000': ('v1', 'b-a3a5cfdab59c', '8f96464ead24', ['main', 'sdk'],
+                         '0acef3d615c73cee128700b649d511867d5a98d4e6e586fc93c0c687bdd729cc'),
+}
+EMPTY_PROFILE = '32ac70bcbc4f535c3a2781f44697459832551ab51d948309e0b54e5a3fc94e4f'
+
+
+def matches_m2_profile(manifest, stamp):
+    title = manifest.get('title_id')
+    if title not in M2_PREWARM:
+        return False
+    version, chain, inputs, modules, _ = M2_PREWARM[title]
+    return (manifest.get('min_os') == '16.1' and manifest.get('package_version') == version
+            and manifest.get('chain') == chain and manifest.get('modules') == modules
+            and manifest.get('framework') == f'DmGame{title}.framework'
+            and f'game\t{title}' in stamp and f'inputs\t{inputs}' in stamp)
+
+
+def seed_m2_profile(folder, manifest, stamp):
+    if not matches_m2_profile(manifest, stamp):
+        return False
+    title = manifest['title_id']
+    path = folder / 'pso_manifest.tsv'
+    compressed = folder / 'pso_manifest.tsv.gz'
+    if (path.is_symlink() or compressed.exists() or compressed.is_symlink()
+            or (path.exists() and sha(path) != EMPTY_PROFILE)
+            or sha(folder / 'shader_map.tsv') != M2_PREWARM[title][-1]):
+        return False
+    seed = Path(__file__).resolve().parents[1] / 'dm/ios/prewarm' / (title + '.tsv.gz')
+    path.write_bytes(gzip.decompress(seed.read_bytes()))
+    return True
+
+
+def verify_m2_resources(bridge, target, manifest, framework):
+    title = manifest['title_id']
+    chain = M2_PREWARM[title][1]
+    stamp = bridge.run('cat ' + Q(target + '/msl/' + chain + '/inputs.tsv')).splitlines()
+    check(matches_m2_profile(manifest, stamp), 'M2 shader input mismatch')
+    tables = {'shader_map.tsv': M2_PREWARM[title][-1]}
+    for module in manifest['modules']:
+        for suffix in ('fixups', 'gates', 'obs', 'cuts'):
+            name = f'{module}.{suffix}.tsv'
+            tables[name] = sha(framework / 'dm' / name)
+    for name, digest in tables.items():
+        check(link_file_digest(bridge, target + '/dm/' + name) == digest, 'M2 table mismatch: ' + name)
 
 
 def seed_extella_link(folder, manifest, stamp):
@@ -650,6 +772,7 @@ def prepare_shader_resources(ipa, framework, work, romfs_sha=None):
         check((layer / 'dm' / table.name).read_bytes() == table.read_bytes(),
               f'Rewrite tables differ between framework and shader package: {table.name}')
     seed_extella_link(layer / 'dm', manifest, stamp)
+    seed_m2_profile(layer / 'dm', manifest, stamp)
     (layer / 'source.sha256').write_text(romfs_sha + '\n')
     # The classic NVN runtime supports the compact mapped image. The device only
     # needs the readiness stamp, side data, and the image, not 50,000 loose files.
@@ -707,6 +830,12 @@ def install(signed, runtime, conf, work):
         say('Checking the existing game image without transferring it')
         body = bridge.job('sha256sum < ' + Q(romfs), bridge.send(b'\n')).split()[0]
         check(body == expected, 'Existing RomFS is missing or differs from this build')
+    elif title == '0100b3f000be2000':
+        with zipfile.ZipFile(conf['baseline_ipa']) as archive:
+            verify_pokken_stages(archive, prefix, manifest, work / 'signed-app' / prefix)
+    elif manifest['title_id'] in M2_PREWARM:
+        framework = work / 'signed-app' / prefix / 'Frameworks' / manifest['framework']
+        verify_m2_resources(bridge, target, manifest, framework)
     elif title == '0100f43008c44000':
         framework = work / 'signed-app' / prefix / 'Frameworks' / manifest['framework']
         verify_za_resources(bridge, target, manifest, framework)

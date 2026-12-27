@@ -152,7 +152,7 @@ kernel void fgw_conf(texture2d<float> cur [[texture(0)]], texture2d<float> prev 
     float rel = r / (a + 0.004f + 0.02f * m), u = smoothstep(p.lambda, p.zbias, rel);
     // R and coarse are unused by the confidence pass. Count textured blocks
     // that still disagree after motion compensation, including disocclusions.
-    if (p.patch > 0 && a > 0.010f) {
+    if (p.patch != 0 && a > 0.010f) {
         atomic_fetch_add_explicit((device atomic_int *)&p.coarse, 1, memory_order_relaxed);
         if (rel > 0.52f && r > 0.012f)
             atomic_fetch_add_explicit((device atomic_int *)&p.R, 1, memory_order_relaxed);
@@ -257,8 +257,31 @@ kernel void fgw_pick(texture2d<float> a [[texture(0)]], texture2d<float> b [[tex
     // Reserve a full-frame hold for widespread mismatch. A passing
     // foreground can expose a third of the screen during a valid pan.
     // Handle such occlusions locally in fgw_interp, keeping the rest moving.
-    if (q.patch > 0 && q.coarse > 0.05f * n && q.R > 0.45f * q.coarse) {
+    if (q.patch != 0 && q.coarse > 0.05f * n && q.R > 0.45f * q.coarse) {
         dst.write(float4(0, 0, 0, -1), g);
+        return;
+    }
+    // Classic Metal's budgeted path keeps the original picture resolution.
+    // Pick one vector per tile, using the predicted midpoint and a cross
+    // through its neighbours. Keep zero motion as a candidate for the HUD.
+    if (q.patch == -1) {
+        float2 local = mv.sample(sn, uv).xy / msz;
+        float2 center = uv - 0.5f * local;
+        const float2 offsets[] = {float2(0), float2(1,0), float2(-1,0), float2(0,1), float2(0,-1)};
+        float best = 1e9f;
+        float2 choice = 0;
+        for (int i = 0; i < 8; ++i) {
+            float2 v = i == 0 ? float2(0) : i == 1 ? local : i == 2 ? camera :
+                       mv.sample(sn, center + offsets[i-3] / msz).xy / msz;
+            if (i && all(v == choice)) continue;
+            float error = 0;
+            for (int j = 0; j < 5; ++j) {
+                float2 pos = uv + 1.5f * px1 * offsets[j];
+                error += fabs(fgw_lum(a.sample(s, pos + 0.5f*v)) - fgw_lum(b.sample(s, pos - 0.5f*v)));
+            }
+            if (error < best) { best = error; choice = v; }
+        }
+        dst.write(float4(choice, 0.2f * best, 3), g);
         return;
     }
     if (q.patch > 0 && length(camera) > 0.006f) {
@@ -288,6 +311,19 @@ kernel void fgw_interp(texture2d<float> a [[texture(0)]], texture2d<float> b [[t
     float4 tile = ms.sample(sn, uv);
     if (tile.w < 0) { dst.write(a.read(g), g); return; }
     float4 cb0 = b.read(g);
+    if (tile.w == 3.0f) {
+        constexpr sampler linearEdge(filter::linear, address::clamp_to_edge, coord::normalized);
+        float2 h = 0.5f * tile.xy;
+        if (all(h == 0) || any(abs(uv + h - 0.5f) > 0.5f) || any(abs(uv - h - 0.5f) > 0.5f)) {
+            dst.write(cb0, g);
+            return;
+        }
+        float4 newer = b.sample(linearEdge, uv - h), older = a.sample(linearEdge, uv + h);
+        float confidence = (1 - smoothstep(0.025f, 0.10f, tile.z)) *
+                           (1 - smoothstep(0.10f, 0.30f, length(newer.rgb - older.rgb)));
+        dst.write(mix(cb0, 0.5f * (newer + older), confidence), g);
+        return;
+    }
     float3 da = fabs(cb0.rgb - a.read(g).rgb), db = fabs(a.read(g).rgb - p2.read(g).rgb);
     float3 dm = max(da, db);
     if (max(dm.x, max(dm.y, dm.z)) <= 2.5f / 255.0f) { dst.write(cb0, g); return; }
