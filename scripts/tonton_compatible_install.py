@@ -541,10 +541,16 @@ def verify_za_resources(bridge, target, manifest, framework):
         check(link_file_digest(bridge, path) == expected, 'Z-A table mismatch: ' + name)
 
 
+def pokken_stage_chain(resources):
+    if (resources / 'msl/b-1deb92fd5515/drp.json').is_file():
+        return '1deb92fd5515'
+    return '3fa577586319'
+
+
 def stage_pokken_stages(archive, prefix, manifest, app, nx):
     """Reuse a complete signed set, or export it once into the unsigned staging area."""
     resources = app / 'GameResources/0100b3f000be2000/Resources'
-    target = resources / 'msl/b-1deb92fd5515'
+    target = resources / 'msl' / ('b-' + pokken_stage_chain(resources))
     extra = []
     if not target.exists():
         check(nx and Path(nx).is_dir(), 'Pokken 1.3.3 needs pokken_nx pointing to its extracted NX directory')
@@ -568,7 +574,7 @@ def verify_pokken_stages(archive, prefix, manifest, app):
           and (app / resources / 'dm/shader_map.tsv').read_bytes() == table, 'Pokken base map mismatch')
     stamp = archive.read(prefix + resources + 'msl/b-a3a5cfdab59c/inputs.tsv').decode().splitlines()
     check(f'game\t{title}' in stamp and 'inputs\t630f2eae8c73' in stamp, 'Pokken base inputs mismatch')
-    chain = '1deb92fd5515'
+    chain = pokken_stage_chain(app / resources)
     extra = app / resources / 'msl' / ('b-' + chain)
     stages = json.loads((extra / 'drp.json').read_bytes())
     digest = hashlib.sha256(json.dumps(stages, sort_keys=True, separators=(',', ':')).encode()).hexdigest()

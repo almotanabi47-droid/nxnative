@@ -4143,7 +4143,7 @@ static NvShader *shader_load(NSString *pc, int stage) {
     NSString *folder = stage_directory(pc);
     NSString *expected = @(NVN_INPUT_CHAIN);
 #ifdef POKKEN_DRP_CHAIN
-    if (folder != g_msl_dir) expected = @POKKEN_DRP_CHAIN;
+    if (folder != g_msl_dir) expected = g_drp_chain;
 #endif
     NSString *lp = [NSString stringWithFormat:@"%@/%@.metallib", folder, pc];
     NSData *jd = nvn_shader_data(folder, [NSString stringWithFormat:@"%@/%@.json", folder, pc]);
@@ -11346,7 +11346,7 @@ static void classic_drop_registered_resources(void) {
     free(g_pidx); g_pidx = NULL; g_pidx_cap = g_pidx_ok = 0; g_plast = -1;
 
 #ifdef POKKEN_DRP_CHAIN
-    g_drp_keys = nil;
+    g_drp_keys = nil; g_drp_folder = nil; g_drp_chain = nil;
 #endif
     g_shmap = nil; g_msl_dir = nil; g_shcache = nil;
     if (nvn_shader_image) {

@@ -203,6 +203,11 @@ static char *read_dir_file_text(const char *dir, const char *rel) {
 }
 
 static char *discover_profile_text(const char *mod_dir) {
+#ifdef DM_EMBEDDED_GAME_PROFILE
+    // Independent library images share the executable and can outlive the
+    // selected game. Each image must resolve its own immutable profile.
+    return strdup(DM_EMBEDDED_GAME_PROFILE);
+#endif
     const char *env_path = getenv("DM_GAME_PROFILE");
     char *txt = env_path && *env_path ? read_file_text(env_path) : NULL;
     if (txt) return txt;

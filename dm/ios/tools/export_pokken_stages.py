@@ -15,7 +15,7 @@ import tempfile
 
 DM = Path(__file__).resolve().parents[2]
 TITLE = '0100B3F000BE2000'
-CHAIN = '1deb92fd5515'
+CHAIN = '3fa577586319'
 BASE = '6b4247cc5e985fcc131a64970b4e9667668bd2b0fbc466624f69f43be6767d7c'
 STAGES = 'fb6b3ee1f690eb9ddae2627636d68d92fffa348351383fd0f9234f356dbb6785'
 

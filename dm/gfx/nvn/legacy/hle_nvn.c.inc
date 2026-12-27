@@ -1852,6 +1852,11 @@ static nvn_fgpu g_fg;   // the GPU time at kmin and at the current hold (nvn_fst
 static _Atomic int g_fs_k;   // the hold presentation follows (0 = not decided yet)
 // The display link runs at 30 Hz at a 30 cap, except while the game fixes its own step at 1 (BotW's VFR override)
 int nvn_game_fps(void) { if (dm_frame_limit_unlimited() && !dm_fps_state) { int max = front_screen_max_fps(); return max > 0 ? max : 60; } int c = fps_present_cap(); if (c) return c == 30 && atomic_load(&g_fs_k) == 1 && fstep_on() ? 60 : c; uint64_t s = atomic_load(&g_itv2_since); return g_hz > 0 && !g_display_mode && s && now_ns() - s >= 1000000000ull ? 30 : 60; }
+// Match the runtime FPS lock to the actual presentation hold. Interpolated
+// frames are not simulation ticks. A missing high-rate hold stays at 60.
+int nvn_fps_high_now(void) {
+    return atomic_load(&g_fs_k) == 1 && nvn_game_fps() >= 120 ? 120 : 60;
+}
 static void present_cfg(const win_t *o) {
     if (g_hz >= 0) return;
     // The interval mode comes from the game profile (present_interval, default game): whether frames follow the present interval the game sets depends on whether the game's logic counts frames, which differs per game. Environment variables override it, and can override the fixed 60 Hz.

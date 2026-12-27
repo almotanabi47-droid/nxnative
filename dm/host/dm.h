@@ -66,7 +66,7 @@ static inline size_t dm_alias_size_for(int ounce) {
 #if TARGET_OS_IPHONE && defined(DM_TONTON_COMPACT_REDENGINE)
     // The retained 4.04b shell still supplies its old 50 GiB override.
     // Its rebuilt allocator fits in the profile's 4.375 GiB alias region.
-    _Static_assert(DM_GAME_MEM_ALIAS == 0x118000000ULL, "Unexpected REDengine alias profile");
+    if (DM_GAME_MEM_ALIAS != 0x118000000ULL) die("Unexpected REDengine alias profile");
     if (as && strtoull(as, NULL, 0) == 0xc80000000ULL) as = NULL;
 #endif
     if (as && *as) {

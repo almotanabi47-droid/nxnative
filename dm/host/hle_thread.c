@@ -659,7 +659,7 @@ static uintptr_t retire_frame_pc(uintptr_t saved) {
 #if defined(DM_OOT_LEGACY_RENDERER) && defined(DM_CLASSIC_SHELF_LIFECYCLE)
 #include "../games/0400486024DEC000/ios16_shelf.h"
 #endif
-#if defined(DM_TEST_WITCHER_WAIT) || (TARGET_OS_IOS && defined(DM_CLASSIC_SHELF_LIFECYCLE) && DM_GAME_PROGRAM_ID == 0x0100E67012924000ull)
+#if defined(DM_TEST_WITCHER_WAIT) || (TARGET_OS_IOS && defined(DM_CLASSIC_SHELF_LIFECYCLE) && DM_INDEPENDENT_PROGRAM_ID == 0x0100E67012924000ull)
 #define DM_WITCHER_WAIT_WALK 1
 #include "../games/0100E67012924000/ios16_shelf.h"
 #endif

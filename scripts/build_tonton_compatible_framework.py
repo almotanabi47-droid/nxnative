@@ -718,6 +718,14 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
         if status.returncode:
             raise RuntimeError(f'{logfile}:\n' + '\n'.join(logfile.read_text(errors='replace').splitlines()[-24:]))
 
+    if any(source.name == 'game_profile.c' for source, _ in srcs):
+        profile = gen / 'game_profile.tsv'
+        subprocess.run([sys.executable, str(host.parent / 'games/game.py'), 'profile', title, str(profile)],
+                       check=True, env=env)
+        (gen / 'embedded_profile.h').write_text(
+            '#define DM_EMBEDDED_GAME_PROFILE ' + json.dumps(profile.read_text(), ensure_ascii=False) + '\n')
+    common.append(f'-DDM_INDEPENDENT_PROGRAM_ID=0x{title}ull')
+
     def compile_unit(item):
         source, base = item
         obj = build_dir / (base + '.o')
@@ -731,6 +739,8 @@ def _build_framework(engine, patched, work, title, modules, minimum, name, displ
             opts = ['-std=gnu11']
         else:
             opts = []
+        if source.name == 'game_profile.c':
+            opts += ['-include', str(gen / 'embedded_profile.h')]
         if base == 'dm_main.c':
             opts += ['-Dmain=dm_main']
         call_logged(cc + common + opts + ['-c', str(source), '-o', str(obj)], build_dir / (base + '.log'))
