@@ -368,3 +368,31 @@ frames and 1,539 generated frames (40.4 / 74.6 fps). Over the final
 cost some simulation throughput under load. These runs do not establish
 sustained 60 / 120 at 1080p. Over 4,800 updates after the initial 1,500,
 107.992 seconds of active time corresponded to 107.955 simulated seconds.
+
+### Recovery under sustained load
+
+On the same iPad the 60.645 hot village run delivered 1,706 real and
+426 generated frames in 45 seconds. At 38 Hz the game already takes
+26.3 ms per frame, so the old 26 ms recovery threshold kept the quota at
+one in four even with a measured midpoint cost of only 3.7 ms.
+
+60.646 keeps the original limits for unknown costs and midpoints over
+5 ms. For cheaper midpoints the 1080p elapsed-time path reduces the
+quota above a 32 ms average. It can restore pairs after two consecutive
+12-frame windows with a projected cost under 30.5 ms. This only changes
+admission of synthetic frames. Game timing still uses elapsed time.
+
+The first full-screen 45-second village sample in 60.646 had 1,755 real
+and 1,755 generated frames (39 / 78 fps).
+During the second route the quota dropped to 2/4 at 4,044 microseconds
+and recovered to 4/4 at 3,764 microseconds. The last 45 seconds had
+1,597 submissions, 1,596 displayed originals and 1,597 displayed
+midpoints (35.49 / 70.96 fps). The counts straddle a display boundary.
+GPU utilization ranged from 99 to 100 percent across 52 samples.
+The extra midpoints cost some game throughput compared with 60.645.
+After the first 1,500 updates, 4,500 updates took 120.049 seconds of
+active time and advanced simulation by 120.049 seconds.
+
+The game returned to the library and the save hashes did not change.
+The log still reported a missing render target and a skipped occlusion
+query without a visibility buffer, also seen before this change.

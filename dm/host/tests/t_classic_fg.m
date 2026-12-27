@@ -61,6 +61,41 @@ static void finish(id<MTLCommandBuffer> cb) {
     assert(!cb.error && !atomic_load(&g_classic_fg_failed));
 }
 
+// A min/max network is determined by its output on binary inputs. Pack
+// all 512 neighbourhoods into one dispatch and check both components.
+static void check_motion_median(void) {
+    enum { width = 32 * 3, height = 16 * 3 };
+    float pixels[height][width][2];
+    for (unsigned m = 0; m < 512; ++m) {
+        for (unsigned bit = 0; bit < 9; ++bit) {
+            float *v = pixels[3 * (m / 32) + bit / 3][3 * (m % 32) + bit % 3];
+            v[0] = (m & (1u << bit)) ? 2.5f : -1.0f;
+            v[1] = (m & (1u << bit)) ? -3.5f : 0.0f;
+        }
+    }
+    MTLTextureDescriptor *d = [MTLTextureDescriptor texture2DDescriptorWithPixelFormat:MTLPixelFormatRG32Float
+                                                width:width height:height mipmapped:NO];
+    d.storageMode = MTLStorageModeShared;
+    d.usage = MTLTextureUsageShaderRead | MTLTextureUsageShaderWrite;
+    id<MTLTexture> input = [g_dev newTextureWithDescriptor:d], output = [g_dev newTextureWithDescriptor:d];
+    assert(input && output);
+    MTLRegion region = MTLRegionMake2D(0, 0, width, height);
+    [input replaceRegion:region mipmapLevel:0 withBytes:pixels bytesPerRow:sizeof pixels[0]];
+    id<MTLCommandBuffer> cb = [g_q commandBuffer];
+    id<MTLComputeCommandEncoder> ce = [cb computeCommandEncoder];
+    oot_fgw_disp(ce, OOT_FGW_MEDIAN, input, output, nil, nil, nil, nil, -1, width, height);
+    [ce endEncoding];
+    [cb commit];
+    [cb waitUntilCompleted];
+    assert(cb.status == MTLCommandBufferStatusCompleted);
+    [output getBytes:pixels bytesPerRow:sizeof pixels[0] fromRegion:region mipmapLevel:0];
+    for (unsigned m = 0; m < 512; ++m) {
+        int high = __builtin_popcount(m) >= 5;
+        float *v = pixels[3 * (m / 32) + 1][3 * (m % 32) + 1];
+        assert(v[0] == (high ? 2.5f : -1.0f) && v[1] == (high ? -3.5f : 0.0f));
+    }
+}
+
 int main(void) {
     @autoreleasepool {
         group = dispatch_group_create();
@@ -81,6 +116,8 @@ int main(void) {
         assert(dispatch_group_wait(group, dispatch_time(DISPATCH_TIME_NOW, 5*NSEC_PER_SEC)) == 0);
         oot_fg_present_halfway(layer, src, crop, 1./60, &half);
         assert(mtl_get_framegen() && !g_oot_fg_seq);
+        assert(oot_fgw_init());
+        check_motion_median();
 #ifdef DM_ZA_RETAINED_202_INPUTS
         assert(timing);
         const double period = 1./30;
@@ -114,6 +151,22 @@ int main(void) {
         for (int i = 0; i < 36; ++i)
             classic_fg_elapsed_pair(&elapsed, .020, 6500);
         assert(elapsed.quota == 4);
+        assert(classic_fg_elapsed_pair(&elapsed, .15, 10000));
+        // Hot 1080p village route. Recover from a burst, then sustain
+        // pairs even if adding the midpoints takes the source to 34 Hz.
+        for (int i = 0; i < 24; ++i)
+            classic_fg_elapsed_pair(&elapsed, .034, 3714);
+        assert(elapsed.quota == 1);
+        for (int i = 0; i < 23; ++i)
+            classic_fg_elapsed_pair(&elapsed, 1./38, 3714);
+        assert(elapsed.quota == 1);
+        classic_fg_elapsed_pair(&elapsed, 1./38, 3714);
+        assert(elapsed.quota == 4);
+        for (int i = 0; i < 96; ++i)
+            assert(classic_fg_elapsed_pair(&elapsed, 1./34, 3714));
+        for (int i = 0; i < 24; ++i)
+            classic_fg_elapsed_pair(&elapsed, 1./34, 7000);
+        assert(elapsed.quota == 1);
         assert(classic_fg_elapsed_pair(&elapsed, .15, 10000));
         assert(!elapsed.count && !elapsed.phase);
         for (int i = 0; i < 108; ++i) classic_fg_admit(&c, period, period);

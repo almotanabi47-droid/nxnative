@@ -332,10 +332,17 @@ static inline int classic_fg_elapsed_pair(classic_fg_cadence *c, double dt, unsi
         // Keep input responsive under sustained pressure. Estimate the
         // cost of restoring the missing midpoints before raising the quota.
         double extra = midpoint_us * 1e-6 * (4 - c->quota) * .25;
-        if (mean > .028 || (mean > .024 && midpoint_us > 10000)) {
+        // A 38 Hz source already takes 26.3 ms, so the old 26 ms
+        // recovery gate could strand a cheap 3.7 ms midpoint at 1/4.
+        // Allow pairs within a 30 Hz source budget, leaving headroom
+        // for input and a separate recovery margin to avoid oscillation.
+        int cheap = midpoint_us > 0 && midpoint_us <= 5000;
+        double pressure = cheap ? .032 : .028;
+        double recovery = cheap ? .0305 : .026;
+        if (mean > pressure || (mean > .024 && midpoint_us > 10000)) {
             c->quota = c->quota > 2 ? 2 : 1;
             c->stable = 0;
-        } else if (c->quota < 4 && mean + extra < .026 && midpoint_us < 9000) {
+        } else if (c->quota < 4 && mean + extra < recovery && midpoint_us < 9000) {
             if (++c->stable == 2) { c->quota = 4; c->stable = 0; }
         } else c->stable = 0;
         c->elapsed = 0;

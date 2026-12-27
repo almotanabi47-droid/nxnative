@@ -138,9 +138,23 @@ kernel void fgw_search(texture2d<float> cur [[texture(0)]], texture2d<float> pre
     mv.write(float4(v, 0, 0), g);
 }
 
-static inline float fgw_med9(thread float *a) {
-    for (int i = 0; i < 5; i++) for (int j = i + 1; j < 9; j++) if (a[j] < a[i]) { float t = a[i]; a[i] = a[j]; a[j] = t; }
-    return a[4];
+static inline float fgw_mid3(float a, float b, float c) {
+    return max(min(a, b), min(max(a, b), c));
+}
+
+static inline float fgw_med9(thread const float *a) {
+    // Sort three triples independently. Of the three minima only the
+    // largest can be fifth, and of the maxima only the smallest can be
+    // fifth. Take their median with the median of the three middle values.
+    float lo[3], mid[3], hi[3];
+    for (int i = 0; i < 3; ++i) {
+        float x = a[3*i], y = a[3*i + 1], z = a[3*i + 2];
+        lo[i] = min(min(x, y), z);
+        mid[i] = fgw_mid3(x, y, z);
+        hi[i] = max(max(x, y), z);
+    }
+    return fgw_mid3(max(max(lo[0], lo[1]), lo[2]), fgw_mid3(mid[0], mid[1], mid[2]),
+                    min(min(hi[0], hi[1]), hi[2]));
 }
 
 kernel void fgw_median(texture2d<float> src [[texture(0)]], texture2d<float, access::write> dst [[texture(1)]], uint2 g [[thread_position_in_grid]]) {
