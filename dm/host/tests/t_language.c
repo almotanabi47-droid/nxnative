@@ -27,6 +27,11 @@ static int checks, fails;
 static const char *const codes[] = {"ja", "en-US", "fr", "de", "it", "es", "zh-CN", "ko", "nl", "pt", "ru", "zh-TW", "en-GB", "fr-CA", "es-419", "zh-Hans", "zh-Hant", "pt-BR", "pl", "th"};
 
 int main(void) {
+    // The runtime profile snapshots the game on first use, including the no-match case.
+    dm_game_t ov; dm_game_default_fill(&ov);
+    ov.display_versions[0] = (dm_game_pair_t){"deadbeef0123456789abcdef01234567", "2.3.4"};
+    ov.ndisplay_versions = 1;
+    dm_game_set_override(&ov);
     // Check the full matrix: both Chinese spellings match their own script;
     // different scripts, region variants and every unrelated language stay distinct.
     for (int32_t lang = 0; lang < 20; lang++) for (int i = 0; i < 20; i++) {
@@ -117,10 +122,6 @@ int main(void) {
         unlink(nacp_path); rmdir(tmp);
         memset(out, 0xaa, sizeof out); h_oe_DispVer(out);
         CHECK(!strcmp(out, "1.0.0"), "GetDisplayVersion falls back to 1.0.0 without control.nacp or matching build");
-        dm_game_t ov; dm_game_default_fill(&ov);
-        ov.display_versions[0] = (dm_game_pair_t){"deadbeef0123456789abcdef01234567", "2.3.4"};
-        ov.ndisplay_versions = 1;
-        dm_game_set_override(&ov);
         module_t fake = {0}; strlcpy(fake.name, "main", sizeof fake.name); strlcpy(fake.build_id, ov.display_versions[0].key, sizeof fake.build_id);
         g_mod = &fake; g_nmod = 1;
         memset(out, 0xaa, sizeof out); h_oe_DispVer(out);
