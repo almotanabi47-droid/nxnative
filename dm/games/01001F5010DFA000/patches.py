@@ -32,3 +32,24 @@ BINDING = [
      'why': "the game's own FieldTeardown destroys the field scene object without re-draining task_mgr after stopping [owner+0xb8], and main+0x16e33ec dereferences weak_ptr::lock without a null check; no host service is on the path, so no host or engine rule can hold it. Whether another Game Freak game shares the function is unchecked",
      'checked': "function-matched on both 1.1.1 and 1.0.0: exactly one match (5 cuts) on each, a 1.1.1 boot to the field setup, and the patched function run on 1.1.1's own bytes in a small interpreter for both null paths. Issue #712's reporters ran the earlier cuts for about 7 hours with no crash (one skip hit right before a new scene loaded)"},
 ]
+
+# Fresh rewrites use dm.h IDs. Only retained legacy images need the compatibility translation.
+# Camera, HUD and variable frame-time consumers verified against Arceus 1.1.1.
+# Geometry reference: Fl4sh9174/Switch-Emulator-Ultrawide-FPS-Mods.
+display_obs = [
+    (0x1261ba0, 2083, "b9024008", "Device camera aspect in w8 after the original MOV/MOVK pair"),
+    (0x191ddd8, 2083, "b9024288", "Device camera aspect in w8 after the original MOV/MOVK pair"),
+    (0x19336c4, 2083, "b902329f", "Device camera aspect in w8 after the original MOV/MOVK pair"),
+    (0x275065c, 2083, "b9024008", "Device camera aspect in w8 after the original MOV/MOVK pair"),
+    (0x124ee04, 2339, "b9002109", "Device camera aspect in w9 after the original MOV/MOVK pair"),
+    (0x194a664, 2339, "d29999aa", "Device camera aspect in w9 after the original MOV/MOVK pair"),
+    (0x124eac4, 2595, "b902410a", "Preserve device aspect when a camera descriptor supplies the original 16:9 in w10"),
+    (0x2abe894, 36, "2d408500", "Device HUD rectangle through saved x8; original LDP pairs read four floats"),
+    (0x2a7e734, 39, "b9419022", "Publish real elapsed frame nanoseconds before the rendering frame"),
+    (0x29faf98, 295, "1e270101", "Animation time step through w8 before the original FMOV s1,w8"),
+    (0x2af25fc, 295, "1e270100", "Animation time step through w8 before the original FMOV s0,w8"),
+    (0x2aa2790, 551, "b940ee6a", "Select interval one through saved w1 before the NVN setter"),
+]
+OBS = {"aee8f150dda1b5a838806e1a5ea6827a": display_obs}
+
+CAPABILITIES = {"aee8f150dda1b5a838806e1a5ea6827a": ("ARCEUS_TIMING",)}

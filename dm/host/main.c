@@ -212,8 +212,13 @@ static void host_preload(int argc, char **argv) {
     // omit the optional target when it reapplies the global settings.
     dm_arceus_timing_init();
 #else
-    if (gate_obs_present(OBS_ARCEUS_TIMING) && getenv("DM_ARCEUS_FPS"))
-        dm_arceus_timing_init();
+    if (gate_obs_present(OBS_ARCEUS_TIMING)) {
+        // A Mac game can launch from Finder without a launcher override.
+#if TARGET_OS_OSX
+        if (!getenv("DM_ARCEUS_FPS")) setenv("DM_ARCEUS_FPS", "60", 0);
+#endif
+        if (getenv("DM_ARCEUS_FPS")) dm_arceus_timing_init();
+    }
 #endif
     dm_exl_fake_rtld();   // with a mod code plugin among the modules: the stand-in rtld its module walk expects below main (hle_exl.c)
     dm_cheats_init();   // the Atmosphère cheat files for this build (hle_cheats.c): picked by first 16 hex digits of main's build ID, which the loader knows now
