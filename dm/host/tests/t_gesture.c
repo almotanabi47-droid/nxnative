@@ -82,18 +82,46 @@ int main(void) {
     check("rotate: a positive turn of about 15 degrees, without a zoom", g[0].scale == 0 && g[0].rot > 15 && g[0].rot < 16);
     up(); rd(7 * S + 50 * MS); newest("rotate: released → Complete", 34, 16, COMPLETE, 0, 0, 0, 0, 0, 0, 0);
     // 9 A press and lift between two reads still makes a Touch, then a Tap
+    two[0].y = two[1].y = 0.5f;
     rd(7 * S + 66 * MS); one(0.5f, 0.5f); up();
     rd(8 * S); newest("between reads: Touch", 36, 18, TOUCH, 640, 360, 0, 0, NEW, 0, 1);
     rd(8 * S + 16 * MS); newest("between reads: Tap", 37, 18, TAP, 640, 360, 0, 0, 0, 0, 1);
-    rd(8 * S + 32 * MS); rd(8 * S + 48 * MS);
+    rd(8 * S + 33 * MS); rd(8 * S + 50 * MS); newest("between reads: Complete, then Idle", 39, 19, IDLE, 0, 0, 0, 0, 0, 0, 0);
+    // 10 Two fingers, one lifts and the other stays down: Cancel, then a Touch of the one left, not new, which does not tap
+    dm_touch_set(two, 2); rd(9 * S); newest("one finger stays: Touch of two fingers", 40, 20, TOUCH, 640, 360, 0, 0, NEW, 0, 2);
+    dm_touch_set(two, 1); rd(9 * S + 16 * MS); newest("one finger stays: Cancel", 41, 20, CANCEL, 0, 0, 0, 0, 0, 0, 0);
+    rd(9 * S + 33 * MS); newest("one finger stays: Touch (320,360), no IsNewTouch, no Idle before it", 42, 21, TOUCH, 320, 360, 0, 0, 0, 0, 1);
+    rd(9 * S + 50 * MS); check("one finger stays: a read with nothing changed adds no entry", g[0].samp == 42);
+    up(); rd(9 * S + 66 * MS); newest("one finger stays: lifted → Cancel, no Tap", 43, 21, CANCEL, 0, 0, 0, 0, 0, 0, 0);
+    rd(9 * S + 83 * MS); newest("one finger stays: Idle", 44, 22, IDLE, 0, 0, 0, 0, 0, 0, 0);
+    // 11 Three fingers that lift one per read: Cancel, a Touch of the one left, Cancel, Idle
+    dm_touch three[3] = {{0, 0.25f, 0.5f}, {1, 0.75f, 0.5f}, {2, 0.5f, 0.75f}}; dm_touch_set(three, 3); rd(10 * S);
+    check("three fingers: Touch of three", g[0].samp == 45 && g[0].type == TOUCH && g[0].attr == NEW && g[0].npt == 3);
+    dm_touch_set(three, 2); rd(10 * S + 16 * MS); newest("three fingers: one lifted → Cancel", 46, 23, CANCEL, 0, 0, 0, 0, 0, 0, 0);
+    dm_touch_set(three, 1); rd(10 * S + 33 * MS); newest("three fingers: the next lifted → Touch of the one left", 47, 24, TOUCH, 320, 360, 0, 0, 0, 0, 1);
+    up(); rd(10 * S + 50 * MS); newest("three fingers: the last lifted → Cancel, no Tap", 48, 24, CANCEL, 0, 0, 0, 0, 0, 0, 0);
+    rd(10 * S + 66 * MS); newest("three fingers: Idle", 49, 25, IDLE, 0, 0, 0, 0, 0, 0, 0);
+    // 12 Two fingers that lift one read apart: Cancel, then Idle, so the next tap is a new touch and taps. Without that Idle the Cancel stayed the newest entry: the next touch, however
+    // much later, counted as part of the cancelled gesture (no IsNewTouch) and ended as a Cancel, and only the tap after it worked
+    dm_touch_set(two, 2); rd(11 * S); newest("uneven lift: Touch of two fingers", 50, 26, TOUCH, 640, 360, 0, 0, NEW, 0, 2);
+    dm_touch_set(two, 1); rd(11 * S + 16 * MS); newest("uneven lift: one lifted → Cancel", 51, 26, CANCEL, 0, 0, 0, 0, 0, 0, 0);
+    up(); rd(11 * S + 33 * MS); newest("uneven lift: the other lifted → Idle, next context", 52, 27, IDLE, 0, 0, 0, 0, 0, 0, 0);
+    rd(11 * S + 50 * MS); check("uneven lift: nothing more after Idle", g[0].samp == 52);
+    one(0.5f, 0.5f); rd(13 * S); newest("uneven lift: a tap 2 s later is a new Touch", 53, 28, TOUCH, 640, 360, 0, 0, NEW, 0, 1);
+    up(); rd(13 * S + 16 * MS); newest("uneven lift: and ends as a Tap", 54, 28, TAP, 640, 360, 0, 0, 0, 0, 1);
+    for (int i = 0; i < 3; i++) rd(13 * S + (uint64_t)(33 + 16 * i) * MS);
+    // 13 The same with the finger count changed the other way: a second finger joins, and both are up by the next read
+    int64_t s0 = g[0].samp, c0 = g[0].ctx; one(0.25f, 0.5f); rd(14 * S); newest("late second finger: Touch of the first", s0 + 1, c0 + 1, TOUCH, 320, 360, 0, 0, NEW, 0, 1);
+    dm_touch_set(two, 2); rd(14 * S + 16 * MS); newest("late second finger: Cancel", s0 + 2, c0 + 1, CANCEL, 0, 0, 0, 0, 0, 0, 0);
+    up(); rd(14 * S + 33 * MS); newest("late second finger: both lifted → Idle, next context", s0 + 3, c0 + 2, IDLE, 0, 0, 0, 0, 0, 0, 0);
     // The directed segment crosses ±180° by 31.4°, then crosses back.
     dm_touch across[2] = {{0, .625f, .4375f}, {1, .375f, .5625f}};
-    dm_touch_set(across, 2); rd(9 * S);
+    dm_touch_set(across, 2); rd(15 * S);
     across[0].y = .5625f; across[1].y = .4375f;
-    dm_touch_set(across, 2); rd(9 * S + 16 * MS);
+    dm_touch_set(across, 2); rd(15 * S + 16 * MS);
     check("rotate: positive 31.4 degrees across the angle boundary", g[0].type == ROTATE && g[0].rot > 31 && g[0].rot < 32);
     across[0].y = .4375f; across[1].y = .5625f;
-    dm_touch_set(across, 2); rd(9 * S + 32 * MS);
+    dm_touch_set(across, 2); rd(15 * S + 32 * MS);
     check("rotate: negative 31.4 degrees across the angle boundary", g[0].type == ROTATE && g[0].rot < -31 && g[0].rot > -32);
     printf("== %d checks, %d failed ==\n", cases, fails);
     return fails != 0;

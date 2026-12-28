@@ -359,7 +359,7 @@ struct LauncherView: View {
                 if m.values["DM_PAD_MAP"] != nil {
                     ControllerButtonsView(model: m)
                 }
-                CloudSavesRow(environment: environment, cloudKitContainer: cloudKitContainer, managed: managedCloudSync)
+                CloudSavesRow(checking: checking, environment: environment, cloudKitContainer: cloudKitContainer, managed: managedCloudSync)
             }
             if PrewarmManifestUpdate.available || PrewarmUpload.available {
                 Box {
@@ -527,13 +527,16 @@ private enum MicrophoneInputDevices {
 
 /// Cloud saves: a folder the save is synced through (dm/host/save_sync.h), the one the iPhone app picks in its launcher's Cloud saves row. It is kept in this app's
 /// preferences as cloudSaves.folder, which launcher.c puts into DM_SAVE_SYNC before the host starts; a DM_SAVE_SYNC an env file or the launch environment set wins, and is shown here.
+/// The folder stays as it is while Play checks it (`checking`): the check and its question are about the folder the game then starts with.
 struct CloudSavesRow: View {
+    let checking: Bool
     @AppStorage("cloudSaves.folder") private var folder = ""
     private let fixed: String?
     private let cloudKitEnabled: Bool
     private let managed: Bool
 
-    init(environment env: [String: String], cloudKitContainer: String?, managed: Bool = false) {
+    init(checking: Bool, environment env: [String: String], cloudKitContainer: String?, managed: Bool = false) {
+        self.checking = checking
         let keys = ((env["DM_ENV_FILE_KEYS"] ?? "") + " " + (env["DM_ENV_LAUNCH_KEYS"] ?? "")).split(separator: " ")
         fixed = keys.contains("DM_SAVE_SYNC") || env["DM_SAVE_SYNC"] != nil ? env["DM_SAVE_SYNC"] : nil
         cloudKitEnabled = managed || cloudKitContainer?.hasPrefix("iCloud.") == true
@@ -561,7 +564,7 @@ struct CloudSavesRow: View {
             Spacer(minLength: 8)
             if fixed == nil {
                 if folder.isEmpty {
-                    Button(tr("Choose Folder…"), action: choose)
+                    Button(tr("Choose Folder…"), action: choose).disabled(checking)
                 } else {
                     Menu("Change…") {
                         Button("Choose Another Folder…", action: choose)
@@ -570,6 +573,7 @@ struct CloudSavesRow: View {
                         Button("Turn Off Cloud Saves") { folder = "" }
                     }
                     .fixedSize()
+                    .disabled(checking)
                 }
             }
         }

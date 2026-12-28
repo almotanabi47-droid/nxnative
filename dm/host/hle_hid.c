@@ -687,20 +687,39 @@ static void bench_clear(uint32_t clear_mask) {   // unbench pads after moving th
     }
     pthread_mutex_unlock(&g_style_lock);
 }
+// The player whose npads deliver each pad (a nibble per pad: that player's index + 1, 0 for none; a pad merged into player 1 is player 1's): its merged state, its left and its right
+// Joy-Con. A pad's latches hold every press until a read takes it, so those of a pad no npad delivers (player 3 in a game for two, a pad the controller applet left out, a slot whose
+// controller left) are presses nobody was asked for: they go when the pad gets a reader, or another one. A player who keeps theirs loses nothing. With g_style_lock held
+static uint32_t g_readers[3] = {1, 1, 1};
+static void readers_set(const uint32_t now[3]) {
+    for (int p = 0; p < DM_PLAYERS; p++) {
+        if ((now[0] ^ g_readers[0]) >> (4 * p) & 15u) atomic_store(&g_pad_latch[p], 0);
+        for (int s = 0; s < 2; s++) if ((now[1 + s] ^ g_readers[1 + s]) >> (4 * p) & 15u) atomic_store(&g_joy_latch[p][s], 0);
+    }
+    memcpy(g_readers, now, sizeof g_readers);
+}
 static int style_slot(uint32_t id) { return id < DM_PLAYERS ? (int)id : id == NPAD_HANDHELD ? DM_PLAYERS : -1; }
 static void styles_sync(void) {
     pthread_mutex_lock(&g_style_lock);
     seats_settle(atomic_load(&g_players), atomic_load(&g_benched), 0);
-    uint32_t changed = 0, single_joy_rumble[2] = {0};
+    uint32_t changed = 0, single_joy_rumble[2] = {0}, readers[3] = {0};
     for (int i = 0; i < STYLE_SLOTS; i++) {
         uint32_t id = i < DM_PLAYERS ? (uint32_t)i : NPAD_HANDHELD;
         npad_ref ref = npad_resolve(id);
         uint32_t st = kind_style(ref, id);
+        uint32_t src = ref.kind != KIND_NONE ? pad_sources(ref.pad) : 0;
+        for (int p = 0; p < DM_PLAYERS; p++) if (src >> p & 1) {
+            uint32_t who = (uint32_t)(ref.pad + 1) << (4 * p);
+            readers[0] |= who;
+            if (p != ref.pad || ref.kind != KIND_RIGHT) readers[1] |= who;
+            if (p != ref.pad || ref.kind != KIND_LEFT) readers[2] |= who;
+        }
         if (ref.kind == KIND_PAD && single_joy_style(st)) single_joy_rumble[st == STYLE_JOYRIGHT] |= pad_sources(ref.pad);
         if (st == g_style_told[i]) continue;
         g_style_told[i] = st;
         changed |= 1u << i;
     }
+    readers_set(readers);   // before the events: the game may read on one
     uint32_t reset = (single_joy_rumble[0] ^ g_single_joy_rumble[0]) | (single_joy_rumble[1] ^ g_single_joy_rumble[1]);
     memcpy(g_single_joy_rumble, single_joy_rumble, sizeof g_single_joy_rumble);
     for (int p = 0; p < DM_PLAYERS; p++) if (reset >> p & 1) dm_haptics_clear(p);
@@ -1736,7 +1755,6 @@ static live_motion *motion_pick(int p, uint64_t upto_guest_ns, motion_state *out
     if (best && out && !motion_copy(best, out)) best = NULL;   // gone stale since: none
     return best;
 }
-static int motion_live(int p, motion_state *out) { return motion_pick(p, guest_ns(), out) != NULL; }
 // One Joy-Con's sensor: its own stream while fresh; NULL (the host's flat sensor) once it has reported its own motion and is still attached but its stream went quiet (a
 // Joy-Con 2 skipping reports, for any length of time), as the pad's merged stream holds the controller in another frame (a sideways Joy-Con's, a quarter turn away); else
 // the pad's merged one (a controller that reports no per-Joy-Con motion, or a Joy-Con not attached)
@@ -2714,7 +2732,7 @@ HLE_FORCE("_ZN2nn3hid17StopSixAxisSensorERKNS0_19SixAxisSensorHandleE", "six-axi
     if (imu_log_setup_due(&stop_count)) LOG("six stop h=%#x", h ? *h : 0u);
 }
 HLE_FORCE("_ZN2nn3hid21GetSixAxisSensorStateEPNS0_18SixAxisSensorStateERKNS0_19SixAxisSensorHandleE", "six-axis sensor current state", void, h_hid_SixState, SixAxisState *s, const uint32_t *h) { six_states(s, 1, *h); }
-HLE_FORCE("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", "physical motion or the simulated shake determines rest", unsigned, h_hid_SixRest, const uint32_t *h) { return six_rest(*h); }
+HLE_FORCE("_ZN2nn3hid21IsSixAxisSensorAtRestERKNS0_19SixAxisSensorHandleE", "physical motion or the simulated shake determines rest", unsigned, h_hid_SixRest, const uint32_t *h) { return h ? six_rest(*h) : 1; }
 
 // SDK 4's ConsoleSixAxisSensor is the console's built-in sensor, separate from the Npad sensors.
 // The SDK's standard getter writes the 32-bit handle 0x13. The host provides no console sensor to

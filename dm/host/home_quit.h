@@ -123,6 +123,14 @@ static inline void hq_cancel(home_quit *q) { if (q->phase != HQ_QUIT && q->phase
 // The game paused in the background is shown again: it gets controller input once Home, A and B are all up, and a Home still held needs a new press
 static inline void hq_resumed(home_quit *q) { if (q->phase == HQ_PAUSED) { q->phase = HQ_SETTLE; q->home = 1; } }
 
+// A controller came or went (can: a connected one can answer the prompt). With none left nobody could close it, so it closes, also while it waits for the buttons to be let go.
+// Returns whether it closed
+static inline int hq_unanswered(home_quit *q, int can) {
+    if (can || (q->phase != HQ_PROMPT && q->phase != HQ_SETTLE)) return 0;
+    hq_cancel(q);
+    return 1;
+}
+
 // The game gets no controller input in these phases
 static inline int hq_blocks_input(hq_phase p) { return p == HQ_PROMPT || p == HQ_SETTLE || p == HQ_QUIT || p == HQ_MENU || p == HQ_PAUSED; }
 

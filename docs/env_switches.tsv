@@ -304,6 +304,7 @@ DM_NVN_LEVEL_GROUP	switch	`0` keeps a run of one-draw passes into the levels and
 DM_NVN_LOADPROBE	diagnostic	NVN – loadprobe (`nvn_mtl_legacy.inc`, `diag_fill_c0_on`)
 DM_NVN_LOG	diagnostic	`=1` logs the creation of NVN objects
 DM_NVN_MAGSCAN	diagnostic	`=<fs key>[:every[:phase]]`: device self-check that reads each pass's colour attachments every `every` frames (default 30) and logs `[mag]` lines for solid magenta 16×16 blocks or non-finite pixels
+DM_NVN_MDI_ICB	switch	`0` disables GPU-encoded `MTLIndirectCommandBuffer` execution for `OP_MULTI_DRAW` (`MultiDraw*IndirectCount` with `max >= 8`) and falls back to per-draw GPU-masked indirect records (`mdx_mask_range` / `sib_plan_range`); on by default (`1`)
 DM_NVN_MEM_PRESSURE	switch	Level at which OS memory pressure events (`DISPATCH_SOURCE_TYPE_MEMORYPRESSURE`) trigger a trim (`mem_trim`: waiting recycled render-target heaps, packaged-texture spares, idle uploaded textures, idle upload staging blocks): `0` logs only, `1` trims at warn and critical (default on iOS), `2` trims at critical only (default on macOS)
 DM_NVN_METALWA	switch	`0` / `1`: turns KosmicKrisp's KK3 ballot rewrite (`dm_mwa3_fc`, `DMSH_MWA_FC`) off / on at runtime; off by default (`issue #3405`: enabling KK3 on macOS 26.7.3 / M2 Max corrupted Ocarina of Time), `1` opts in for testing or affected titles
 DM_NVN_MIN_REDUCTION	diagnostic	NVN – min reduction (`main_tv.m`, `activate_environment`)
