@@ -49,6 +49,37 @@ static double fg_time(void) { return test_time ? test_time : CACurrentMediaTime(
 #include "oot16/nvn_fg_legacy.inc"
 #undef CACurrentMediaTime
 
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+static void check_elapsed_pair_recovery(void) {
+    // At 38 Hz, only known costs up to and including 5 ms get the
+    // 30.5 ms recovery budget. The source alone exceeds the usual 26 ms.
+    const double dt = 1. / 38;
+    const struct { unsigned us; int quota; } cases[] = {
+        {0, 1}, {1, 4}, {5000, 4}, {5001, 1},
+    };
+    for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; ++i) {
+        classic_fg_cadence c = {.quota = 1};
+        for (int frame = 1; frame <= 24; ++frame) {
+            classic_fg_elapsed_pair(&c, dt, cases[i].us);
+            assert(c.quota == (frame < 24 ? 1 : cases[i].quota));
+        }
+        // Both cadences admit frame 24. Count the next full cycle.
+        int admitted = 0;
+        for (int frame = 0; frame < 4; ++frame)
+            admitted += classic_fg_elapsed_pair(&c, dt, cases[i].us);
+        assert(admitted == cases[i].quota);
+    }
+
+    // One expensive window breaks the streak. Recovery needs two new ones.
+    classic_fg_cadence c = {.quota = 1};
+    for (int window = 1; window <= 4; ++window) {
+        for (int frame = 0; frame < 12; ++frame)
+            classic_fg_elapsed_pair(&c, dt, window == 2 ? 5001 : 5000);
+        assert(c.quota == (window == 4 ? 4 : 1));
+    }
+}
+#endif
+
 #if defined(NFS_BND2_CHAIN) && defined(TEST_NFS_DOCKED)
 enum { W = 1920, H = 1080, SW = 1920, SH = 1080 };
 #else
@@ -97,6 +128,9 @@ static void check_motion_median(void) {
 }
 
 int main(void) {
+#if defined(DM_CLASSIC_FRAMEGEN) && !defined(DM_ZA_RETAINED_202_INPUTS)
+    check_elapsed_pair_recovery();
+#endif
     @autoreleasepool {
         group = dispatch_group_create();
         g_dev = MTLCreateSystemDefaultDevice();
