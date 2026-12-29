@@ -17,7 +17,7 @@ on:
 jobs:
   legacy-compile:
     name: Legacy host compile check (iOS 16.1, no game inputs)
-    runs-on: xcode-27
+    runs-on: macos-26
     timeout-minutes: 60
     env:
       DM_IOS_RENDERER: legacy
